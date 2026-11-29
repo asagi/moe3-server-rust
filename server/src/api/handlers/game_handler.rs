@@ -1660,6 +1660,7 @@ where
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+    let admin_view_requested = is_admin_view_all_requested(&headers);
 
     let game_service = std::sync::Arc::clone(&state.game_service);
     let user_repository = std::sync::Arc::clone(&state.user_repository);
@@ -1674,6 +1675,7 @@ where
             &season,
             after_uuid,
             authorization.as_deref(),
+            admin_view_requested,
         )
     })
     .await;
@@ -1703,6 +1705,10 @@ where
 }
 
 /// 外交履歴取得の純粋関数（テスト可能）
+///
+/// `admin_view_requested` は管理者による全件閲覧（X-Admin-View: all）が要求されたかどうか。
+/// リクエスト者が管理者の場合だけ有効とし、すべての発言を全文で返す。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_get_games_logs<U, G>(
     service: &GameService<U, G>,
     user_repository: &U,
@@ -1711,6 +1717,7 @@ pub(crate) fn handle_get_games_logs<U, G>(
     season: &str,
     after_uuid: Option<Uuid>,
     authorization: Option<&str>,
+    admin_view_requested: bool,
 ) -> Result<super::GetGameLogsResponse, super::GetGameLogsHandlerError>
 where
     U: UserRepository,
@@ -1732,33 +1739,105 @@ where
         .find_by_game_and_season(game_uuid, season, after_uuid)
         .map_err(super::GetGameLogsHandlerError::Repository)?;
 
-    // 認証トークンからリクエストユーザーの担当 Power を取得
-    let viewer_power = if let Some(auth) = authorization {
+    // 認証トークンからリクエストユーザーを取得
+    let viewer_user = if let Some(auth) = authorization {
         let token = auth.trim().trim_start_matches("Bearer ").trim();
         if token.is_empty() {
             None
         } else {
-            let user = user_repository
+            user_repository
                 .find_by_access_token(token)
-                .map_err(super::GetGameLogsHandlerError::Repository)?;
-            user.and_then(|u| game.players.iter().find(|p| p.user_uuid == u.uuid).and_then(|p| p.power))
+                .map_err(super::GetGameLogsHandlerError::Repository)?
         }
     } else {
         None
     };
 
-    let mut messages = apply_log_access_control(records, &game, viewer_power);
+    let viewer = log_viewer_of(&game, viewer_user.as_ref(), admin_view_requested);
+    let mut messages = apply_log_access_control(records, &game, viewer);
     attach_sender_users(&mut messages, user_repository).map_err(super::GetGameLogsHandlerError::Repository)?;
     Ok(super::GetGameLogsResponse { messages })
+}
+
+///
+/// 発言の閲覧者の列挙体
+///
+/// 進行中の卓で、どの発言をどこまで見せるかを決めるために使う。
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LogViewer {
+    /// 担当国の視点（担当国が無いユーザー・未認証は `None`）
+    Power(Option<Power>),
+    /// 管理者による全件閲覧（X-Admin-View: all）。すべての発言を全文で見せる
+    AdminAll,
+}
+
+/// 管理者による全件閲覧を指定するヘッダ名
+const ADMIN_VIEW_HEADER: &str = "x-admin-view";
+
+/// 管理者による全件閲覧を指定するヘッダの値
+const ADMIN_VIEW_ALL: &str = "all";
+
+/// 成り代わり先ユーザー名を指定するヘッダ名
+const IMPERSONATE_USER_NAME_HEADER: &str = "x-impersonate-user-name";
+
+///
+/// 管理者による全件閲覧（X-Admin-View: all）が要求されているかどうかを返す
+///
+/// 成り代わり（X-Impersonate-User-Name）が同時に指定されている場合は、成り代わりを優先して `false` を返す。
+/// リクエスト者が管理者かどうかはここでは判定しない（`log_viewer_of` で判定する）。
+///
+pub(super) fn is_admin_view_all_requested(headers: &HeaderMap) -> bool {
+    if is_impersonating(headers) {
+        return false;
+    }
+    headers.get(ADMIN_VIEW_HEADER).is_some_and(|value| {
+        String::from_utf8_lossy(value.as_bytes())
+            .trim()
+            .eq_ignore_ascii_case(ADMIN_VIEW_ALL)
+    })
+}
+
+/// 成り代わり（X-Impersonate-User-Name）付きのリクエストかどうかを返す
+pub(super) fn is_impersonating(headers: &HeaderMap) -> bool {
+    headers
+        .get(IMPERSONATE_USER_NAME_HEADER)
+        .is_some_and(|value| !String::from_utf8_lossy(value.as_bytes()).trim().is_empty())
+}
+
+///
+/// リクエストユーザーから発言の閲覧者を決める
+///
+/// 全件閲覧が要求され、かつリクエストユーザーが管理者の場合だけ `LogViewer::AdminAll` を返す。
+/// それ以外は担当国の視点とする。
+///
+pub(super) fn log_viewer_of(
+    game: &crate::Game,
+    viewer_user: Option<&crate::UserRecord>,
+    admin_view_requested: bool,
+) -> LogViewer {
+    if admin_view_requested && viewer_user.is_some_and(|user| user.is_admin) {
+        return LogViewer::AdminAll;
+    }
+    LogViewer::Power(viewer_user.and_then(|user| {
+        game.players
+            .iter()
+            .find(|player| player.user_uuid == user.uuid)
+            .and_then(|player| player.power)
+    }))
 }
 
 /// アクセス制御を適用してメッセージ一覧を返す
 pub(super) fn apply_log_access_control(
     records: Vec<crate::MessageRecord>,
     game: &crate::Game,
-    viewer_power: Option<Power>,
+    viewer: LogViewer,
 ) -> Vec<super::GameLogMessage> {
-    if game.status != GameStatus::InProgress {
+    let viewer_power = match viewer {
+        LogViewer::AdminAll => None,
+        LogViewer::Power(power) => power,
+    };
+    if game.status != GameStatus::InProgress || viewer == LogViewer::AdminAll {
         return records.into_iter().map(to_game_log_message_full).collect();
     }
 
@@ -5415,6 +5494,7 @@ mod tests {
             "1901s",
             None,
             None,
+            false,
         )
         .expect_err("should fail");
 
@@ -5440,6 +5520,7 @@ mod tests {
             "9999z",
             None,
             None,
+            false,
         )
         .expect_err("should fail");
 
@@ -5508,6 +5589,7 @@ mod tests {
             "1901s",
             None,
             None,
+            false,
         )
         .expect("should succeed");
         let json = serde_json::to_value(&response).expect("serialize");
@@ -5581,7 +5663,7 @@ mod tests {
             make_message_record("system", None, vec![]),
         ];
 
-        let result = apply_log_access_control(records, &game, None);
+        let result = apply_log_access_control(records, &game, LogViewer::Power(None));
 
         assert_eq!(result.len(), 5);
     }
@@ -5594,7 +5676,7 @@ mod tests {
             make_message_record("system", None, vec![]),
         ];
 
-        let result = apply_log_access_control(records, &game, None);
+        let result = apply_log_access_control(records, &game, LogViewer::Power(None));
 
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].kind, "public");
@@ -5606,7 +5688,7 @@ mod tests {
         let game = in_progress_game();
         let records = vec![make_message_record("personal", Some(crate::domain::Power::France), vec![])];
 
-        let result = apply_log_access_control(records, &game, None);
+        let result = apply_log_access_control(records, &game, LogViewer::Power(None));
 
         assert!(result.is_empty());
     }
@@ -5616,7 +5698,7 @@ mod tests {
         let game = in_progress_game();
         let records = vec![make_message_record("ghost", Some(crate::domain::Power::France), vec![])];
 
-        let result = apply_log_access_control(records, &game, None);
+        let result = apply_log_access_control(records, &game, LogViewer::Power(None));
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].kind, "ghost");
@@ -5632,7 +5714,7 @@ mod tests {
             vec![crate::domain::Power::England],
         )];
 
-        let result = apply_log_access_control(records, &game, None);
+        let result = apply_log_access_control(records, &game, LogViewer::Power(None));
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].kind, "masked");
@@ -5645,7 +5727,7 @@ mod tests {
         let game = in_progress_game();
         let records = vec![make_message_record("personal", Some(crate::domain::Power::France), vec![])];
 
-        let result = apply_log_access_control(records, &game, Some(crate::domain::Power::France));
+        let result = apply_log_access_control(records, &game, LogViewer::Power(Some(crate::domain::Power::France)));
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].kind, "personal");
@@ -5656,7 +5738,7 @@ mod tests {
         let game = in_progress_game();
         let records = vec![make_message_record("personal", Some(crate::domain::Power::England), vec![])];
 
-        let result = apply_log_access_control(records, &game, Some(crate::domain::Power::France));
+        let result = apply_log_access_control(records, &game, LogViewer::Power(Some(crate::domain::Power::France)));
 
         assert!(result.is_empty());
     }
@@ -5670,7 +5752,7 @@ mod tests {
             vec![crate::domain::Power::England],
         )];
 
-        let result = apply_log_access_control(records, &game, Some(crate::domain::Power::France));
+        let result = apply_log_access_control(records, &game, LogViewer::Power(Some(crate::domain::Power::France)));
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].kind, "confidential");
@@ -5686,7 +5768,7 @@ mod tests {
             vec![crate::domain::Power::England],
         )];
 
-        let result = apply_log_access_control(records, &game, Some(crate::domain::Power::England));
+        let result = apply_log_access_control(records, &game, LogViewer::Power(Some(crate::domain::Power::England)));
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].kind, "confidential");
@@ -5702,7 +5784,7 @@ mod tests {
             vec![crate::domain::Power::England],
         )];
 
-        let result = apply_log_access_control(records, &game, Some(crate::domain::Power::Austria));
+        let result = apply_log_access_control(records, &game, LogViewer::Power(Some(crate::domain::Power::Austria)));
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].kind, "masked");
@@ -5715,7 +5797,7 @@ mod tests {
         let game = game_with_units_for(crate::domain::Power::Austria);
         let records = vec![make_message_record("ghost", Some(crate::domain::Power::France), vec![])];
 
-        let result = apply_log_access_control(records, &game, Some(crate::domain::Power::Austria));
+        let result = apply_log_access_control(records, &game, LogViewer::Power(Some(crate::domain::Power::Austria)));
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].kind, "ghost");
@@ -5728,7 +5810,7 @@ mod tests {
         let game = game_with_units_for(crate::domain::Power::England);
         let records = vec![make_message_record("ghost", Some(crate::domain::Power::France), vec![])];
 
-        let result = apply_log_access_control(records, &game, Some(crate::domain::Power::France));
+        let result = apply_log_access_control(records, &game, LogViewer::Power(Some(crate::domain::Power::France)));
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].kind, "ghost");

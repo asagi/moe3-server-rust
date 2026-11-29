@@ -78,6 +78,9 @@ static INSTANCE_LOCK: Mutex<Option<Arc<File>>> = Mutex::new(None);
 /// 成り代わり先ユーザー ID を指定するヘッダ名
 const IMPERSONATE_USER_NAME_HEADER: HeaderName = HeaderName::from_static("x-impersonate-user-name");
 
+/// 管理者による全件閲覧を指定するヘッダ名
+const ADMIN_VIEW_HEADER: HeaderName = HeaderName::from_static("x-admin-view");
+
 /// SSE 再接続時の最終イベント ID ヘッダ名
 const LAST_EVENT_ID_HEADER: HeaderName = HeaderName::from_static("last-event-id");
 
@@ -206,6 +209,7 @@ fn create_cors_layer(allowed_origins: &[String]) -> Result<CorsLayer, Box<dyn Er
             AUTHORIZATION,
             CONTENT_TYPE,
             IMPERSONATE_USER_NAME_HEADER,
+            ADMIN_VIEW_HEADER,
             LAST_EVENT_ID_HEADER,
         ]))
 }

@@ -38,9 +38,13 @@ use super::Power;
 use super::RepositoryError;
 use super::SqliteMessageRepository;
 use super::UserRepository;
+use super::game_handler::LogViewer;
 use super::game_handler::apply_log_access_control;
 use super::game_handler::attach_sender_users;
+use super::game_handler::is_admin_view_all_requested;
+use super::game_handler::is_impersonating;
 use super::game_handler::is_power_eliminated;
+use super::game_handler::log_viewer_of;
 use super::game_handler::optional_bearer_token;
 use super::game_handler::phase_kind_str;
 use super::game_handler::to_game_log_message_full;
@@ -54,9 +58,6 @@ const MAX_CONTEXT_CHARS: usize = 2000;
 
 /// SSE の接続維持用コメントの送信間隔
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
-
-/// 成り代わり先ユーザー名を指定するヘッダ名
-const IMPERSONATE_USER_NAME_HEADER: &str = "x-impersonate-user-name";
 
 /// SSE の再接続時に最後に受け取ったイベント ID を指定するヘッダ名
 const LAST_EVENT_ID_HEADER: &str = "last-event-id";
@@ -137,6 +138,19 @@ struct StreamUpdate {
 }
 
 ///
+/// SSE 配信の受信者の列挙体
+///
+/// 担当国は卓の状況に応じて変わるため、ユーザー UUID で持ち、取得のたびに解決する。
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamViewer {
+    /// ユーザー（未認証は `None`）
+    User(Option<Uuid>),
+    /// 管理者による全件閲覧
+    AdminAll,
+}
+
+///
 /// SSE 配信の状態の構造体
 ///
 struct StreamState<U, G>
@@ -150,6 +164,8 @@ where
     receiver: broadcast::Receiver<Uuid>,
     game_uuid: Uuid,
     viewer_user_uuid: Option<Uuid>,
+    /// 管理者による全件閲覧（接続時に X-Admin-View: all を指定した管理者）かどうか
+    admin_view_all: bool,
     cursor: Option<Uuid>,
     season: String,
     phase_kind: &'static str,
@@ -370,14 +386,6 @@ fn is_phase_closed_for_messages(game: &crate::Game) -> bool {
     )
 }
 
-/// 成り代わり（X-Impersonate-User-Name）付きのリクエストかどうかを返す
-fn is_impersonating(headers: &HeaderMap) -> bool {
-    headers
-        .get(IMPERSONATE_USER_NAME_HEADER)
-        .map(|value| !String::from_utf8_lossy(value.as_bytes()).trim().is_empty())
-        .unwrap_or(false)
-}
-
 /// 投稿用の発言種別を解析する
 fn parse_post_kind(kind: &str) -> Result<PostKind, PostGameMessageHandlerError> {
     match kind {
@@ -458,6 +466,7 @@ where
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_string());
+    let admin_view_requested = is_admin_view_all_requested(&headers);
 
     // 取りこぼしを防ぐため、起点を決める前に保存通知を購読しておく
     let receiver = state.message_repository.subscribe();
@@ -466,9 +475,11 @@ where
     let message_repository = Arc::clone(&state.message_repository);
     let init_result = tokio::task::spawn_blocking(move || {
         let game = game_service.get_game(game_uuid)?;
-        let viewer_user_uuid = game_service
-            .find_viewer_user_uuid(optional_bearer_token(authorization.as_deref()))
+        let viewer_user = game_service
+            .find_viewer_user(optional_bearer_token(authorization.as_deref()))
             .map_err(crate::GetGameError::Repository)?;
+        let viewer_user_uuid = viewer_user.as_ref().map(|user| user.uuid);
+        let admin_view_all = log_viewer_of(&game, viewer_user.as_ref(), admin_view_requested) == LogViewer::AdminAll;
         // 起点の指定が無い場合は、接続時点より後のメッセージだけを配信する
         let cursor = match after {
             Some(after) => Some(after),
@@ -481,12 +492,13 @@ where
             phase_kind_str(&game),
             board_fingerprint(&game),
             viewer_user_uuid,
+            admin_view_all,
             cursor,
         ))
     })
     .await;
 
-    let (season, phase_kind, board, viewer_user_uuid, cursor) = match init_result {
+    let (season, phase_kind, board, viewer_user_uuid, admin_view_all, cursor) = match init_result {
         Ok(Ok(initial)) => initial,
         Ok(Err(crate::GetGameError::NotFound)) => {
             return (
@@ -521,6 +533,7 @@ where
         receiver,
         game_uuid,
         viewer_user_uuid,
+        admin_view_all,
         cursor,
         season,
         phase_kind,
@@ -569,7 +582,11 @@ where
         let user_repository = Arc::clone(&state.user_repository);
         let message_repository = Arc::clone(&state.message_repository);
         let game_uuid = state.game_uuid;
-        let viewer_user_uuid = state.viewer_user_uuid;
+        let viewer = if state.admin_view_all {
+            StreamViewer::AdminAll
+        } else {
+            StreamViewer::User(state.viewer_user_uuid)
+        };
         let cursor = state.cursor;
         let season = state.season.clone();
         let phase_kind = state.phase_kind;
@@ -580,7 +597,7 @@ where
                 user_repository.as_ref(),
                 message_repository.as_ref(),
                 game_uuid,
-                viewer_user_uuid,
+                viewer,
                 cursor,
                 KnownPhase {
                     season: &season,
@@ -657,7 +674,7 @@ fn collect_stream_update<U, G>(
     user_repository: &U,
     message_repository: &SqliteMessageRepository,
     game_uuid: Uuid,
-    viewer_user_uuid: Option<Uuid>,
+    viewer: StreamViewer,
     cursor: Option<Uuid>,
     known: KnownPhase<'_>,
 ) -> Result<StreamUpdate, StreamUpdateError>
@@ -679,13 +696,16 @@ where
     let board = board_fingerprint(&game);
     let board_changed = known.board.is_some_and(|known_board| known_board != board);
 
-    let viewer_power = viewer_user_uuid.and_then(|viewer| {
-        game.players
-            .iter()
-            .find(|player| player.user_uuid == viewer)
-            .and_then(|player| player.power)
-    });
-    let mut messages = apply_log_access_control(records, &game, viewer_power);
+    let viewer = match viewer {
+        StreamViewer::AdminAll => LogViewer::AdminAll,
+        StreamViewer::User(viewer_user_uuid) => LogViewer::Power(viewer_user_uuid.and_then(|viewer| {
+            game.players
+                .iter()
+                .find(|player| player.user_uuid == viewer)
+                .and_then(|player| player.power)
+        })),
+    };
+    let mut messages = apply_log_access_control(records, &game, viewer);
     attach_sender_users(&mut messages, user_repository).map_err(StreamUpdateError::Repository)?;
 
     Ok(StreamUpdate {
@@ -1063,7 +1083,7 @@ mod tests {
             &fixture.user_repository,
             &fixture.message_repository,
             fixture.game_uuid,
-            viewer,
+            StreamViewer::User(viewer),
             cursor,
             KnownPhase {
                 season,
@@ -1557,6 +1577,227 @@ mod tests {
         assert_eq!(update.cursor, Some(last.message_uuid));
     }
 
+    /// フランスが公開発言・独り言・イギリスへの密談を投稿し、投稿前のカーソルを返す
+    fn post_mixed_messages(fixture: &Fixture) -> Option<Uuid> {
+        let cursor = fixture
+            .message_repository
+            .find_latest_message_uuid(fixture.game_uuid)
+            .expect("latest should succeed");
+        post(fixture, Some("token-f"), false, body("public", None, "公開", false)).expect("public");
+        post(fixture, Some("token-f"), false, body("personal", None, "独り言", false)).expect("personal");
+        post(
+            fixture,
+            Some("token-f"),
+            false,
+            body("confidential", Some(vec!["e"]), "密談", false),
+        )
+        .expect("confidential");
+        cursor
+    }
+
+    /// メッセージの種別と本文の組を返す
+    fn kinds_and_contexts(messages: &[GameLogMessage]) -> Vec<(&str, Option<&str>)> {
+        messages.iter().map(|m| (m.kind.as_str(), m.context.as_deref())).collect()
+    }
+
+    /// 管理者の全件閲覧で見えるはずの内容
+    const ALL_MESSAGES: [(&str, Option<&str>); 3] = [
+        ("public", Some("公開")),
+        ("personal", Some("独り言")),
+        ("confidential", Some("密談")),
+    ];
+
+    /// 担当国を持たない第三者として絞り込まれた内容
+    const FILTERED_MESSAGES: [(&str, Option<&str>); 2] = [("public", Some("公開")), ("masked", None)];
+
+    /// 指定のトークン・ヘッダで、管理者の全件閲覧かどうかを判定する（接続時・取得時の判定と同じ手順）
+    fn resolve_log_viewer(fixture: &Fixture, token: &str, headers: &[(&'static str, &'static str)]) -> LogViewer {
+        let mut header_map = HeaderMap::new();
+        for (name, value) in headers {
+            header_map.insert(*name, axum::http::HeaderValue::from_static(value));
+        }
+        let game = fixture.service.get_game(fixture.game_uuid).expect("game");
+        let viewer_user = fixture.service.find_viewer_user(token).expect("find viewer");
+        log_viewer_of(&game, viewer_user.as_ref(), is_admin_view_all_requested(&header_map))
+    }
+
+    #[test]
+    fn stream_update_admin_view_all_returns_every_message_in_full() {
+        let fixture = fixture(GameStatus::InProgress);
+        let cursor = post_mixed_messages(&fixture);
+
+        let update = collect_stream_update(
+            &fixture.service,
+            &fixture.user_repository,
+            &fixture.message_repository,
+            fixture.game_uuid,
+            StreamViewer::AdminAll,
+            cursor,
+            KnownPhase {
+                season: "1901s",
+                phase_kind: "main",
+                board: None,
+            },
+        )
+        .expect("collect should succeed");
+
+        assert_eq!(kinds_and_contexts(&update.messages), ALL_MESSAGES.to_vec());
+    }
+
+    #[test]
+    fn admin_view_all_is_enabled_only_for_admin_with_header() {
+        let fixture = fixture(GameStatus::InProgress);
+
+        // 管理者 + X-Admin-View: all（値の大文字小文字・前後の空白は問わない）
+        assert_eq!(
+            resolve_log_viewer(&fixture, "token-admin", &[("x-admin-view", "all")]),
+            LogViewer::AdminAll
+        );
+        assert_eq!(
+            resolve_log_viewer(&fixture, "token-admin", &[("x-admin-view", " ALL ")]),
+            LogViewer::AdminAll
+        );
+
+        // 管理者でもヘッダが無い・値が違う場合は絞り込む
+        assert_eq!(resolve_log_viewer(&fixture, "token-admin", &[]), LogViewer::Power(None));
+        assert_eq!(
+            resolve_log_viewer(&fixture, "token-admin", &[("x-admin-view", "none")]),
+            LogViewer::Power(None)
+        );
+
+        // 管理者でないユーザーのヘッダは無視する
+        assert_eq!(
+            resolve_log_viewer(&fixture, "token-o", &[("x-admin-view", "all")]),
+            LogViewer::Power(None)
+        );
+        assert_eq!(
+            resolve_log_viewer(&fixture, "token-f", &[("x-admin-view", "all")]),
+            LogViewer::Power(Some(Power::France))
+        );
+
+        // 成り代わりと同時の場合は成り代わりを優先する
+        // （ルーターで Authorization は成り代わり先のトークンに差し替え済み）
+        assert_eq!(
+            resolve_log_viewer(
+                &fixture,
+                "token-e",
+                &[("x-admin-view", "all"), ("x-impersonate-user-name", "england")]
+            ),
+            LogViewer::Power(Some(Power::England))
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_admin_view_all_sends_every_message_in_full() {
+        let fixture = fixture(GameStatus::InProgress);
+        let cursor = fixture
+            .message_repository
+            .find_latest_message_uuid(fixture.game_uuid)
+            .expect("latest should succeed");
+        let mut state = stream_state(&fixture, None, cursor, false);
+        state.admin_view_all = true;
+
+        // 接続中に届いた他国間の密談・他国の独り言も全文で送る
+        let personal = post(&fixture, Some("token-f"), false, body("personal", None, "独り言", false)).expect("personal");
+        let (event, state) = tokio::time::timeout(Duration::from_secs(5), next_stream_event(state))
+            .await
+            .expect("should not time out")
+            .expect("stream should yield");
+        let event = format!("{:?}", event.expect("infallible"));
+        assert!(event.contains(&personal.message_uuid.to_string()), "event: {}", event);
+        assert!(event.contains(r#"\"kind\":\"personal\""#), "event: {}", event);
+
+        let confidential = post(
+            &fixture,
+            Some("token-f"),
+            false,
+            body("confidential", Some(vec!["e"]), "密談", false),
+        )
+        .expect("confidential");
+        let (event, _) = tokio::time::timeout(Duration::from_secs(5), next_stream_event(state))
+            .await
+            .expect("should not time out")
+            .expect("stream should yield");
+        let event = format!("{:?}", event.expect("infallible"));
+        assert!(event.contains(&confidential.message_uuid.to_string()), "event: {}", event);
+        assert!(event.contains(r#"\"kind\":\"confidential\""#), "event: {}", event);
+    }
+
+    // ------------------------------------------------------------------------
+    // handle_get_games_logs（管理者の全件閲覧）
+    // ------------------------------------------------------------------------
+
+    fn logs(fixture: &Fixture, token: &str, admin_view_requested: bool) -> Vec<GameLogMessage> {
+        super::super::game_handler::handle_get_games_logs(
+            &fixture.service,
+            &fixture.user_repository,
+            &fixture.message_repository,
+            fixture.game_uuid,
+            "1901s",
+            None,
+            Some(&format!("Bearer {}", token)),
+            admin_view_requested,
+        )
+        .expect("get logs should succeed")
+        .messages
+    }
+
+    #[test]
+    fn logs_admin_view_all_returns_every_message_in_full() {
+        let fixture = fixture(GameStatus::InProgress);
+        post_mixed_messages(&fixture);
+
+        assert_eq!(
+            kinds_and_contexts(&logs(&fixture, "token-admin", true)),
+            ALL_MESSAGES.to_vec()
+        );
+    }
+
+    #[test]
+    fn logs_admin_without_header_is_filtered() {
+        let fixture = fixture(GameStatus::InProgress);
+        post_mixed_messages(&fixture);
+
+        assert_eq!(
+            kinds_and_contexts(&logs(&fixture, "token-admin", false)),
+            FILTERED_MESSAGES.to_vec()
+        );
+    }
+
+    #[test]
+    fn logs_non_admin_with_header_is_filtered() {
+        let fixture = fixture(GameStatus::InProgress);
+        post_mixed_messages(&fixture);
+
+        assert_eq!(
+            kinds_and_contexts(&logs(&fixture, "token-o", true)),
+            FILTERED_MESSAGES.to_vec()
+        );
+        // 参加者は担当国の視点のまま（他国の独り言は見えず、自国宛ての密談は全文）
+        assert_eq!(
+            kinds_and_contexts(&logs(&fixture, "token-e", true)),
+            vec![("public", Some("公開")), ("confidential", Some("密談"))]
+        );
+    }
+
+    #[test]
+    fn logs_admin_view_with_impersonation_is_filtered_as_target() {
+        let fixture = fixture(GameStatus::InProgress);
+        post_mixed_messages(&fixture);
+
+        // 成り代わり時は Authorization が成り代わり先（イギリス）に差し替わり、全件閲覧は要求されない扱いになる
+        let mut headers = HeaderMap::new();
+        headers.insert("x-admin-view", axum::http::HeaderValue::from_static("all"));
+        headers.insert("x-impersonate-user-name", axum::http::HeaderValue::from_static("england"));
+        let admin_view_requested = is_admin_view_all_requested(&headers);
+        assert!(!admin_view_requested);
+
+        assert_eq!(
+            kinds_and_contexts(&logs(&fixture, "token-e", admin_view_requested)),
+            vec![("public", Some("公開")), ("confidential", Some("密談"))]
+        );
+    }
+
     #[test]
     fn stream_update_includes_system_notice() {
         let fixture = fixture(GameStatus::InProgress);
@@ -1628,6 +1869,7 @@ mod tests {
             receiver: fixture.message_repository.subscribe(),
             game_uuid: fixture.game_uuid,
             viewer_user_uuid: viewer,
+            admin_view_all: false,
             cursor,
             season: "1901s".to_string(),
             phase_kind: "main",
@@ -1778,7 +2020,7 @@ mod tests {
             &fixture.user_repository,
             &fixture.message_repository,
             fixture.game_uuid,
-            None,
+            StreamViewer::User(None),
             None,
             KnownPhase {
                 season: "1901s",

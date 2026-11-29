@@ -1053,12 +1053,21 @@ where
     /// 認証が任意の API 向け。トークンが空・未登録の場合はエラーにせず `None` を返す。
     ///
     pub(crate) fn find_viewer_user_uuid(&self, access_token: &str) -> Result<Option<Uuid>, RepositoryError> {
+        Ok(self.find_viewer_user(access_token)?.map(|user| user.uuid))
+    }
+
+    ///
+    /// アクセストークンから閲覧者のユーザーを取得する
+    ///
+    /// トークンが空の場合は `None` を返す。
+    ///
+    pub(crate) fn find_viewer_user(&self, access_token: &str) -> Result<Option<UserRecord>, RepositoryError> {
         let access_token = access_token.trim();
         if access_token.is_empty() {
             return Ok(None);
         }
 
-        Ok(self.user_repository.find_by_access_token(access_token)?.map(|user| user.uuid))
+        self.user_repository.find_by_access_token(access_token)
     }
 
     ///
