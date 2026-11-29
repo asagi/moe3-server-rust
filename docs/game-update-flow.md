@@ -115,7 +115,7 @@ game_repository.update(game)
     │
     ▼
 メッセージ追記（変化に応じて）
-    ├─ StartSeason … 新フェイズがメインフェイズになった場合
+    ├─ StartSeason … 新フェイズがメインフェイズになった場合（計算し直した next_update_at を、そのフェイズの更新期限として記録）
     │       └─ 卓主が無政府状態なら続けて OwnerAbsent も追記
     ├─ Solo     … 制覇終了（Finished かつ is_solo）
     ├─ Draw     … 和平終了（Finished かつ is_draw）
