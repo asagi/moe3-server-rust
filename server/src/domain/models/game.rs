@@ -106,6 +106,21 @@ impl Game {
     }
 
     ///
+    /// 次回更新日時を JST の "YYYY-MM-DD HH:mm" 形式で返す
+    ///
+    /// 次回更新日時が無い場合は `None` を返す。
+    ///
+    pub(crate) fn next_update_at_jst(&self) -> Option<String> {
+        let jst = FixedOffset::east_opt(9 * 60 * 60).expect("JST offset should be valid");
+        self.next_update_at.map(|naive_utc| {
+            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive_utc, chrono::Utc)
+                .with_timezone(&jst)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+    }
+
+    ///
     /// 次のフェイズの更新予定日時を計算する
     ///
     pub(crate) fn calculate_next_update(&self, previous_next_update: NaiveDateTime, next_phase: &Phase) -> NaiveDateTime {

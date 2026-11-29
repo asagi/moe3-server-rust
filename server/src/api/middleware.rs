@@ -111,8 +111,11 @@ where
             }
         }
 
-        for (game_uuid, turn, _season) in started_seasons {
-            if let Err(error) = self.message_repository.append_start_season_message(game_uuid, &turn) {
+        for (game_uuid, turn, _season, next_update_at) in started_seasons {
+            if let Err(error) = self
+                .message_repository
+                .append_start_season_message(game_uuid, &turn, next_update_at.as_deref())
+            {
                 eprintln!(
                     "failed to persist StartSeason message (game_uuid={}, turn={}): {}",
                     game_uuid, turn, error

@@ -29,7 +29,10 @@ where
     game_repository: G,
 }
 
-type StartedSeasonMessage = (uuid::Uuid, String, String);
+/// メインフェイズ開始のメッセージ（卓 UUID・ターン・シーズン表記・更新期限（JST の "YYYY-MM-DD HH:mm"））
+type StartedSeasonMessage = (uuid::Uuid, String, String, Option<String>);
+/// 開始したメインフェイズ（ターン・シーズン表記・更新期限（JST の "YYYY-MM-DD HH:mm"））
+type StartedSeason = (String, String, Option<String>);
 type SoloMessage = (uuid::Uuid, super::Power);
 type DrawMessage = uuid::Uuid;
 type ClosedMessage = uuid::Uuid;
@@ -43,7 +46,7 @@ type ProgressGamesResult = (
     Vec<DrawMessage>,
     Vec<ClosedMessage>,
 );
-type ProgressGameResult = (bool, bool, Option<(String, String)>, Option<super::Power>, bool, bool);
+type ProgressGameResult = (bool, bool, Option<StartedSeason>, Option<super::Power>, bool, bool);
 const SOLO_SUPPLY_CENTER_THRESHOLD: usize = 18;
 
 /// 卓進行サービスの構造体の実装
@@ -94,8 +97,8 @@ where
                 aborted_game_uuids.push(game_uuid);
             }
 
-            if let Some((turn, season)) = started_season {
-                started_seasons.push((game_uuid, turn, season));
+            if let Some((turn, season, next_update_at)) = started_season {
+                started_seasons.push((game_uuid, turn, season, next_update_at));
             }
 
             if let Some(power) = solo_power {
@@ -206,7 +209,9 @@ where
             game.phases.last().map(|phase| phase.kind),
             Some(crate::domain::PhaseKind::SpringMain(_)) | Some(crate::domain::PhaseKind::FallMain(_))
         ) {
-            game.current_season_label().map(|season| (game.current_turn(), season))
+            // 更新期限は、フェイズを進めて計算し直した後の値（開始したメインフェイズの締め切り）
+            game.current_season_label()
+                .map(|season| (game.current_turn(), season, game.next_update_at_jst()))
         } else {
             None
         };
@@ -948,6 +953,70 @@ mod tests {
             updated.next_update_at,
             Some(past_date.and_hms_opt(15, 5, 0).expect("valid datetime"))
         );
+    }
+
+    #[test]
+    fn progress_games_reports_started_season_with_its_next_update_at() {
+        for progress_mode in [ProgressMode::Scheduled, ProgressMode::Consensus] {
+            for duration_type in [DurationType::Normal, DurationType::Short] {
+                let regulation = Regulation::new(
+                    FaceType::Girls,
+                    progress_mode,
+                    duration_type,
+                    chrono::NaiveDate::from_ymd_opt(2026, 4, 19).expect("valid date"),
+                    21,
+                )
+                .expect("valid regulation");
+                let past_date = (chrono::Utc::now().naive_utc() - chrono::Duration::days(1)).date();
+                let past = past_date.and_hms_opt(14, 32, 0).expect("valid datetime");
+                let game = sample_full_game_with_regulation(Some(past), regulation);
+                let game_uuid = game.uuid;
+                let users = InMemoryUserRepository::new(users_for_full_game(&game, chrono::Utc::now()));
+                let repository = InMemoryGameRepository::new(vec![game]);
+                let service = GameProgressionService::new(users, repository.clone());
+
+                let (_, _, started_seasons, ..) = service.progress_games().expect("progress should succeed");
+
+                // 開始したメインフェイズの更新期限（フェイズを進めて計算し直した値）が JST で入る
+                let updated = repository.updated_first().expect("updated game should exist");
+                let expected = updated.next_update_at_jst();
+                assert!(expected.is_some(), "{:?} {:?}", progress_mode, duration_type);
+                assert_eq!(
+                    started_seasons,
+                    vec![(game_uuid, "1901s".to_string(), "1901 年春".to_string(), expected)],
+                    "{:?} {:?}",
+                    progress_mode,
+                    duration_type
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn progress_games_reports_started_season_next_update_at_in_jst() {
+        let regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            chrono::NaiveDate::from_ymd_opt(2026, 4, 19).expect("valid date"),
+            21,
+        )
+        .expect("valid regulation");
+        let past_date = (chrono::Utc::now().naive_utc() - chrono::Duration::days(1)).date();
+        let past = past_date.and_hms_opt(14, 32, 0).expect("valid datetime");
+        let game = sample_full_game_with_regulation(Some(past), regulation);
+        let users = InMemoryUserRepository::new(users_for_full_game(&game, chrono::Utc::now()));
+        let repository = InMemoryGameRepository::new(vec![game]);
+        let service = GameProgressionService::new(users, repository.clone());
+
+        let (_, _, started_seasons, ..) = service.progress_games().expect("progress should succeed");
+
+        // 前回更新（UTC 14:32 = JST 23:32）の翌日 21 時（JST）= UTC 12:00
+        let expected = format!(
+            "{} 21:00",
+            past_date.succ_opt().expect("date should exist").format("%Y-%m-%d")
+        );
+        assert_eq!(started_seasons[0].3, Some(expected));
     }
 
     #[test]

@@ -123,6 +123,9 @@ pub(crate) enum SystemNoticeCatalog {
     StartSeason {
         // ターン文字列（例: "1901s"）。本文では日本語のシーズン表記（例: "1901 年春"）にする
         season: String,
+        // 開始したメインフェイズの更新期限（JST の "YYYY-MM-DD HH:mm"）。本文には含めない。
+        // 記録するようになる前のメッセージでは `None`
+        next_update_at: Option<String>,
     },
     DrawProposed,
     OwnerAbsent,
@@ -187,7 +190,7 @@ impl fmt::Display for SystemNoticeCatalog {
             Self::Aborted => {
                 write!(f, "プレイヤーが揃わなかったため、募集を終了します。")
             }
-            Self::StartSeason { season } => {
+            Self::StartSeason { season, .. } => {
                 let label = Game::season_label_from_turn(season).unwrap_or_else(|| season.clone());
                 write!(f, "{} のメインフェイズが開始されました。", label)
             }
@@ -313,7 +316,14 @@ impl SystemNoticeCatalog {
     pub(crate) fn notice_params(&self) -> Value {
         match self {
             Self::GameCreated { user } | Self::PlayerJoined { user } => json!({ "username": user.username }),
-            Self::StartSeason { season } => json!({ "season": season }),
+            Self::StartSeason {
+                season,
+                next_update_at: Some(next_update_at),
+            } => json!({ "season": season, "next_update_at": next_update_at }),
+            Self::StartSeason {
+                season,
+                next_update_at: None,
+            } => json!({ "season": season }),
             Self::Solo { power }
             | Self::ProgressConsented { power }
             | Self::ProgressConsensusRescinded { power }
@@ -405,8 +415,10 @@ impl SystemNoticeCatalog {
             });
         }
         if let Some(label) = Self::between(context, "", " のメインフェイズが開始されました。") {
+            // 更新期限は本文に含まれず、延長などで正確な値が分からないため復元しない
             return Some(Self::StartSeason {
                 season: Self::turn_by_season_label(label)?,
+                next_update_at: None,
             });
         }
         if let Some(name) = Self::between(context, "", " による制覇が達成されました。お疲れさまでした。") {
@@ -558,6 +570,7 @@ mod tests {
             SystemNoticeCatalog::Aborted,
             SystemNoticeCatalog::StartSeason {
                 season: "1901s".to_string(),
+                next_update_at: None,
             },
             SystemNoticeCatalog::DrawProposed,
             SystemNoticeCatalog::OwnerAbsent,
@@ -657,9 +670,20 @@ mod tests {
 
         let start_season = SystemNoticeCatalog::StartSeason {
             season: "1901f".to_string(),
+            next_update_at: Some("2026-11-28 23:00".to_string()),
         };
         assert_eq!(start_season.to_string(), "1901 年秋 のメインフェイズが開始されました。");
-        assert_eq!(start_season.notice_params(), json!({ "season": "1901f" }));
+        assert_eq!(
+            start_season.notice_params(),
+            json!({ "season": "1901f", "next_update_at": "2026-11-28 23:00" })
+        );
+
+        // 更新期限を記録していない（移行した古い）メッセージでは params に含めない
+        let legacy_start_season = SystemNoticeCatalog::StartSeason {
+            season: "1901f".to_string(),
+            next_update_at: None,
+        };
+        assert_eq!(legacy_start_season.notice_params(), json!({ "season": "1901f" }));
 
         assert_eq!(SystemNoticeCatalog::Ready.notice_params(), json!({}));
     }

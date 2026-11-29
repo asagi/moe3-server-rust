@@ -122,7 +122,7 @@
       "created_at": "2026-05-10 20:00",
       "notice": {
         "type": "start_season",
-        "params": { "season": "1901s" }
+        "params": { "season": "1901s", "next_update_at": "2026-05-11 21:00" }
       }
     },
     {
@@ -170,6 +170,11 @@
 - `Unit` は [盤面取得 API](./games-game-uuid-board__get.md) の `units[]` と同じ形（`{ "power": "g", "kind": "a", "location": "mun" }`）。
 - `username` は Discord のユーザー名（`@` なし）。Discord の数値 ID は含めない。
 - `context`（本文）は従来どおり返す。
+- `start_season` の `params`:
+  - `season`: 開始したシーズン（`turn` と同じ形）。
+  - `next_update_at`: 開始したメインフェイズの更新期限（JST、`"YYYY-MM-DD HH:mm"`）。メインフェイズが始まった時点の値で、合意進行の卓でも入る。本文には含まれない。
+    - 卓主が後から延長しても書き換えない（延長の経緯は `next_update_at_changed` で分かる）。
+    - 記録するようになる前のメッセージには無い（キー自体を含めない）。本文から逆算しても正確な値が分からないため、埋めない。
 - 種類を保存するようになる前のシステムメッセージは、サーバー起動後の最初のアクセス時に本文から種類と値を逆算して埋める。逆算できない本文は `notice: null` のまま。
 
 | `type`                         | `params`                                                                | 本文の例                                                                 |
@@ -178,7 +183,7 @@
 | `player_joined`                | `{ "username": "alice" }`                                               | `@alice が参加を表明しました。`                                          |
 | `ready`                        | `{}`                                                                    | `プレイヤーが揃い、担当国が割り当てられました。`                         |
 | `aborted`                      | `{}`                                                                    | `プレイヤーが揃わなかったため、募集を終了します。`                       |
-| `start_season`                 | `{ "season": "1901s" }`（`turn` と同じ形）                              | `1901 年春 のメインフェイズが開始されました。`                           |
+| `start_season`                 | `{ "season": "1901s", "next_update_at": "2026-11-28 23:00" }`（下記）   | `1901 年春 のメインフェイズが開始されました。`                           |
 | `draw_proposed`                | `{}`                                                                    | `卓主によって講和が宣言されました。`                                     |
 | `owner_absent`                 | `{}`                                                                    | `卓主が消息不明のため、自動的に講和の手続きが進められます。`             |
 | `draw_rescinded`               | `{}`                                                                    | `卓主によって講和が撤回されました。`                                     |

@@ -323,13 +323,22 @@ impl SqliteMessageRepository {
     ///
     /// 季節ごとのメインフェイズ開始のシステムメッセージを保存する
     ///
-    pub(crate) fn append_start_season_message(&self, game_uuid: Uuid, turn: &str) -> Result<(), RepositoryError> {
+    /// `next_update_at` は開始したメインフェイズの更新期限（JST の "YYYY-MM-DD HH:mm"）。
+    /// 後から卓主が延長しても書き換えない（延長は次回更新時刻変更のメッセージで記録する）。
+    ///
+    pub(crate) fn append_start_season_message(
+        &self,
+        game_uuid: Uuid,
+        turn: &str,
+        next_update_at: Option<&str>,
+    ) -> Result<(), RepositoryError> {
         let connection = self.open_connection()?;
 
         self.init_schema(&connection)?;
 
         let catalog = SystemNoticeCatalog::StartSeason {
             season: turn.to_string(),
+            next_update_at: next_update_at.map(str::to_string),
         };
         let message = Message {
             sender: None,
@@ -1508,8 +1517,12 @@ mod tests {
             .append_unit_removed_message(game_uuid, "1901s", Unit::new_fleet(Power::Russia, province))
             .expect("append unit removed message should succeed");
         repository
-            .append_start_season_message(game_uuid, "1901s")
+            .append_start_season_message(game_uuid, "1901s", Some("2026-11-28 23:00"))
             .expect("append start season message should succeed");
+        // 卓主が延長しても、記録済みのメインフェイズ開始の更新期限は書き換えない
+        repository
+            .append_next_update_at_changed_message(game_uuid, "1901s", "2026-11-29 23:00")
+            .expect("append next update at changed message should succeed");
 
         let result = repository.find_by_game_after(game_uuid, None).expect("should succeed");
         assert_eq!(
@@ -1523,7 +1536,14 @@ mod tests {
             result[1].notice,
             Some(SystemNoticeRecord {
                 notice_type: "start_season".to_string(),
-                params: serde_json::json!({ "season": "1901s" }),
+                params: serde_json::json!({ "season": "1901s", "next_update_at": "2026-11-28 23:00" }),
+            })
+        );
+        assert_eq!(
+            result[2].notice,
+            Some(SystemNoticeRecord {
+                notice_type: "next_update_at_changed".to_string(),
+                params: serde_json::json!({ "next_update_at": "2026-11-29 23:00" }),
             })
         );
     }
