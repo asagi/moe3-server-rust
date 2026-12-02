@@ -22,6 +22,8 @@ pub(crate) use sqlite_game_repository::SqliteGameRepository;
 pub(crate) use sqlite_message_repository::MessageRecord;
 pub(crate) use sqlite_message_repository::MessageSenderKind;
 pub(crate) use sqlite_message_repository::NewChatMessage;
+pub(crate) use sqlite_message_repository::ReadStateKey;
+pub(crate) use sqlite_message_repository::ReadStateRecord;
 pub(crate) use sqlite_message_repository::SqliteMessageRepository;
 pub(crate) use sqlite_user_repository::SqliteUserRepository;
 pub(crate) use user_repository::DiscordProfile;

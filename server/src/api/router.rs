@@ -53,6 +53,7 @@ use super::handlers::get_games_board;
 use super::handlers::get_games_logs;
 use super::handlers::get_games_messages_stream;
 use super::handlers::get_games_orders;
+use super::handlers::get_games_read_state;
 use super::handlers::get_games_result;
 use super::handlers::get_users_me;
 use super::handlers::post_auth_login;
@@ -67,6 +68,8 @@ use super::handlers::put_admin_games_territories;
 use super::handlers::put_admin_games_units;
 use super::handlers::put_games_orders;
 use super::handlers::put_games_progress_consensus;
+use super::handlers::put_games_read_state_channel;
+use super::handlers::put_games_read_state_since;
 
 // ============================================================================
 // definitions
@@ -452,6 +455,15 @@ where
         .route(
             "/games/{game_uuid}/messages/stream",
             get(get_games_messages_stream::<U, G, D>),
+        )
+        .route("/games/{game_uuid}/read-state", get(get_games_read_state::<U, G, D>))
+        .route(
+            "/games/{game_uuid}/read-state/since",
+            put(put_games_read_state_since::<U, G, D>),
+        )
+        .route(
+            "/games/{game_uuid}/read-state/channels/{channel_id}",
+            put(put_games_read_state_channel::<U, G, D>),
         )
         .route("/games/{game_uuid}/players", post(post_games_players::<U, G, D>))
         .route(
