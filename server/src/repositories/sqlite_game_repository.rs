@@ -816,6 +816,7 @@ impl SqliteGameRepository {
             last_phase_kind: Option<String>,
             last_phase_year: Option<i32>,
             owner_user_uuid: Option<String>,
+            is_private: bool,
         }
 
         let rows: Vec<SummaryRow> = {
@@ -838,6 +839,7 @@ impl SqliteGameRepository {
                     last_phase_kind: row.get(10)?,
                     last_phase_year: row.get(11)?,
                     owner_user_uuid: row.get(12)?,
+                    is_private: row.get(13)?,
                 })
             })
             .map_err(|error| RepositoryError::Unavailable(format!("query load summaries: {}", error)))?
@@ -881,6 +883,7 @@ impl SqliteGameRepository {
                 player_count: row.player_count as u64,
                 season_label,
                 owner_user_uuid,
+                is_private: row.is_private,
             });
         }
 
@@ -1447,7 +1450,8 @@ impl GameRepository for SqliteGameRepository {
                 lp.phase_kind AS last_phase_kind,
                 lp.phase_year AS last_phase_year,
                 (SELECT user_uuid FROM game_players WHERE game_uuid = g.uuid AND is_owner != 0 ORDER BY id ASC LIMIT 1)
-                    AS owner_user_uuid
+                    AS owner_user_uuid,
+                g.keyword IS NOT NULL AS is_private
             FROM games g
             LEFT JOIN game_phases AS lp
                 ON lp.game_uuid = g.uuid
@@ -1512,7 +1516,8 @@ impl GameRepository for SqliteGameRepository {
                 lp.phase_kind AS last_phase_kind,
                 lp.phase_year AS last_phase_year,
                 (SELECT user_uuid FROM game_players WHERE game_uuid = g.uuid AND is_owner != 0 ORDER BY id ASC LIMIT 1)
-                    AS owner_user_uuid
+                    AS owner_user_uuid,
+                g.keyword IS NOT NULL AS is_private
             FROM games g
             LEFT JOIN game_phases AS lp
                 ON lp.game_uuid = g.uuid
@@ -2211,6 +2216,30 @@ mod transaction_tests {
         assert!(matches!(summaries[0].status, GameStatus::Preparing));
         assert_eq!(summaries[0].player_count, 1);
         assert_eq!(summaries[0].owner_user_uuid, Some(owner));
+    }
+
+    #[test]
+    fn find_paginated_returns_is_private_by_keyword() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+        let owner = uuid::Uuid::now_v7();
+        let mut private = sample_game(uuid::Uuid::now_v7(), owner, GameStatus::Preparing);
+        private.keyword = Some("secret".to_string());
+        let public = sample_game(uuid::Uuid::now_v7(), owner, GameStatus::Preparing);
+        repository.insert(NewGame { game: private.clone() }).expect("insert private");
+        repository.insert(NewGame { game: public.clone() }).expect("insert public");
+
+        let (by_status, _) = repository
+            .find_paginated_by_status(GameStatusFilter::Active, 1, 20)
+            .expect("should succeed");
+        let (by_user, _) = repository
+            .find_paginated_by_user_uuid(owner, None, 1, 20)
+            .expect("should succeed");
+
+        for summaries in [by_status, by_user] {
+            let is_private_of = |uuid| summaries.iter().find(|s| s.uuid == uuid).expect("summary").is_private;
+            assert!(is_private_of(private.uuid));
+            assert!(!is_private_of(public.uuid));
+        }
     }
 
     #[test]

@@ -168,6 +168,8 @@ pub(crate) struct GameListItem {
     pub regulation: GameListItemRegulation,
     pub player_count: u64,
     pub is_owner: bool,
+    /// 鍵卓かどうか（鍵のキーワードそのものは返さない）
+    pub is_private: bool,
 }
 
 ///

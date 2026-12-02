@@ -1418,6 +1418,7 @@ mod tests {
             player_count: game.players.len() as u64,
             season_label: game.current_season_label(),
             owner_user_uuid: game.players.iter().find(|p| p.is_owner).map(|p| p.user_uuid),
+            is_private: game.keyword.is_some(),
         }
     }
 

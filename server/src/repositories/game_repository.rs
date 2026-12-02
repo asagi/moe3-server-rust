@@ -48,6 +48,8 @@ pub(crate) struct GameSummary {
     pub season_label: Option<String>,
     /// 卓主のユーザー UUID（卓主が存在しない場合は `None`）
     pub owner_user_uuid: Option<Uuid>,
+    /// 鍵卓（キーワードが設定されている）かどうか
+    pub is_private: bool,
 }
 
 ///

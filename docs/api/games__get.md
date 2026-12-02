@@ -91,7 +91,8 @@ Authorization: Bearer <access_token>
         "duration_type": "normal"
       },
       "player_count": 3,
-      "is_owner": false
+      "is_owner": false,
+      "is_private": true
     }
   ],
   "total": 1,
@@ -114,6 +115,7 @@ Authorization: Bearer <access_token>
 | `regulation`     | `object`         | レギュレーション情報                                 |
 | `player_count`   | `number`         | 現在の参加人数                                       |
 | `is_owner`       | `boolean`        | リクエスト者がその卓の卓主か（未認証時は `false`）   |
+| `is_private`     | `boolean`        | 鍵卓か（[卓情報取得 API](./games-game-uuid__get.md) の `is_private` と同じ値）。鍵（キーワード）そのものは返さない |
 
 #### `status` の値
 
