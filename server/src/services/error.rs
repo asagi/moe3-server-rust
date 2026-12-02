@@ -424,3 +424,33 @@ impl fmt::Display for SetNextUpdateAtError {
         }
     }
 }
+
+///
+/// 開始日・更新時刻変更エラーの列挙体
+///
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SetStartError {
+    Unauthorized,
+    NotFound,
+    Forbidden(String),
+    InvalidRequest(String),
+    TooSoon,
+    Repository(RepositoryError),
+}
+
+/// 開始日・更新時刻変更エラーの列挙体の実装（Error トレイト）
+impl Error for SetStartError {}
+
+/// 開始日・更新時刻変更エラーの列挙体の実装（fmt::Display トレイト）
+impl fmt::Display for SetStartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => write!(f, "unauthorized"),
+            Self::NotFound => write!(f, "game not found"),
+            Self::Forbidden(message) => write!(f, "forbidden: {}", message),
+            Self::InvalidRequest(message) => write!(f, "invalid request: {}", message),
+            Self::TooSoon => write!(f, "start datetime must be more than 30 minutes after now"),
+            Self::Repository(error) => write!(f, "repository error: {}", error),
+        }
+    }
+}

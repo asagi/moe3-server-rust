@@ -1240,7 +1240,9 @@ impl GameRepository for SqliteGameRepository {
                     is_draw = ?5,
                     is_solo = ?6,
                     next_update = ?7,
-                    updated_at = ?8
+                    updated_at = ?8,
+                    regulation_start_date = ?9,
+                    regulation_first_period_hour = ?10
                 WHERE uuid = ?1
                 "#,
                 params![
@@ -1252,6 +1254,8 @@ impl GameRepository for SqliteGameRepository {
                     game.is_solo as i32,
                     game.next_update_at.map(Self::serialize_next_update),
                     now,
+                    game.regulation.start_date.to_string(),
+                    game.regulation.first_period_hour as i32,
                 ],
             )
             .map_err(|error| RepositoryError::Unavailable(format!("update game: {}", error)))?;
@@ -1962,6 +1966,57 @@ mod tests {
             .expect("find should succeed")
             .expect("game should exist");
         assert!(restored.players[0].is_accepting_draw);
+    }
+
+    #[test]
+    fn update_persists_regulation_start_date_and_first_period_hour() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+
+        let regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            chrono::NaiveDate::from_ymd_opt(2026, 4, 19).expect("valid date"),
+            0,
+        )
+        .expect("valid regulation");
+
+        let game = Game {
+            uuid: uuid::Uuid::now_v7(),
+            game_number: None,
+            keyword: None,
+            regulation,
+            players: vec![Player {
+                user_uuid: uuid::Uuid::now_v7(),
+                power: None,
+                is_accepting_draw: false,
+                progress_consented: false,
+                is_idle: false,
+                is_owner: true,
+                requested_power: None,
+            }],
+            phases: vec![Phase::new_ready()],
+            status: GameStatus::Preparing,
+            is_draw: false,
+            is_solo: false,
+            next_update_at: None,
+        };
+
+        let mut created = repository.insert(NewGame { game }).expect("insert should succeed");
+
+        created.regulation.start_date = chrono::NaiveDate::from_ymd_opt(2026, 4, 21).expect("valid date");
+        created.regulation.first_period_hour = 21;
+        repository.update(&created).expect("update should succeed");
+
+        let restored = repository
+            .find_by_uuid(created.uuid)
+            .expect("find should succeed")
+            .expect("game should exist");
+        assert_eq!(
+            restored.regulation.start_date,
+            chrono::NaiveDate::from_ymd_opt(2026, 4, 21).expect("valid date")
+        );
+        assert_eq!(restored.regulation.first_period_hour, 21);
     }
 
     #[test]

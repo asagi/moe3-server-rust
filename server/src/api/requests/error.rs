@@ -122,6 +122,19 @@ pub(crate) enum SetNextUpdateAtRequestValidationError {
 }
 
 ///
+/// 開始日・更新時刻変更リクエストのバリデーションエラーの列挙体
+///
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SetStartRequestValidationError {
+    MissingAuthorization,
+    InvalidAuthorizationScheme,
+    MissingAccessToken,
+    InvalidGameUuid,
+    InvalidStartDate,
+    InvalidFirstPeriodHour,
+}
+
+///
 /// 卓一覧取得リクエストのバリデーションエラーの列挙体
 ///
 #[derive(Debug, Clone, PartialEq, Eq)]

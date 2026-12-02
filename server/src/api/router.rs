@@ -64,6 +64,7 @@ use super::handlers::post_games_players;
 use super::handlers::put_admin_games_draw_proposal;
 use super::handlers::put_admin_games_next_update_at;
 use super::handlers::put_admin_games_progress_mode;
+use super::handlers::put_admin_games_start;
 use super::handlers::put_admin_games_territories;
 use super::handlers::put_admin_games_units;
 use super::handlers::put_games_orders;
@@ -478,6 +479,7 @@ where
             "/admin/games/{game_uuid}/next-update-at",
             put(put_admin_games_next_update_at::<U, G, D>),
         )
+        .route("/admin/games/{game_uuid}/start", put(put_admin_games_start::<U, G, D>))
         .route(
             "/admin/games/{game_uuid}/units/{location}",
             put(put_admin_games_units::<U, G, D>).delete(delete_admin_games_units::<U, G, D>),

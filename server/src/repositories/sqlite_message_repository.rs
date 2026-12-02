@@ -1211,6 +1211,29 @@ impl SqliteMessageRepository {
         Ok(())
     }
 
+    pub(crate) fn append_start_changed_message(
+        &self,
+        game_uuid: Uuid,
+        turn: &str,
+        start_at: &str,
+        first_period_hour: u8,
+    ) -> Result<(), RepositoryError> {
+        let connection = self.open_connection()?;
+        self.init_schema(&connection)?;
+        let catalog = SystemNoticeCatalog::StartChanged {
+            start_at: start_at.to_string(),
+            first_period_hour,
+        };
+        let message = Message {
+            sender: None,
+            turn: turn.to_string(),
+            context: catalog.to_string(),
+            kind: MessageKind::system(catalog),
+        };
+        self.insert_system_message(&connection, game_uuid, &message)?;
+        Ok(())
+    }
+
     pub(crate) fn append_next_update_at_changed_message(
         &self,
         game_uuid: Uuid,

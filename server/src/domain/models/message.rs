@@ -169,6 +169,12 @@ pub(crate) enum SystemNoticeCatalog {
     NextUpdateAtChanged {
         next_update_at: String,
     },
+    StartChanged {
+        // 変更後の開始日時（JST の "YYYY-MM-DD HH:mm"）。次回更新時刻と同じ
+        start_at: String,
+        // 変更後の毎日の更新時刻（JST、0〜23 時）
+        first_period_hour: u8,
+    },
     PowerReturned {
         power: Power,
     },
@@ -267,6 +273,16 @@ impl fmt::Display for SystemNoticeCatalog {
             Self::NextUpdateAtChanged { next_update_at } => {
                 write!(f, "次回更新時刻が {} に変更されました。", next_update_at)
             }
+            Self::StartChanged {
+                start_at,
+                first_period_hour,
+            } => {
+                write!(
+                    f,
+                    "開始日時が {} に変更されました（毎日の更新時刻は {} 時）。",
+                    start_at, first_period_hour
+                )
+            }
             Self::PowerReturned { power } => {
                 write!(f, "{} が無政府状態から復帰しました。", power.name())
             }
@@ -303,6 +319,7 @@ impl SystemNoticeCatalog {
             Self::ProgressConsensusRescinded { .. } => "progress_consensus_rescinded",
             Self::ProgressConsensusReached => "progress_consensus_reached",
             Self::NextUpdateAtChanged { .. } => "next_update_at_changed",
+            Self::StartChanged { .. } => "start_changed",
             Self::PowerReturned { .. } => "power_returned",
         }
     }
@@ -353,6 +370,10 @@ impl SystemNoticeCatalog {
                 "old_power": old_power.symbol(),
             }),
             Self::NextUpdateAtChanged { next_update_at } => json!({ "next_update_at": next_update_at }),
+            Self::StartChanged {
+                start_at,
+                first_period_hour,
+            } => json!({ "start_at": start_at, "first_period_hour": first_period_hour }),
             Self::Ready
             | Self::Aborted
             | Self::DrawProposed
@@ -439,6 +460,13 @@ impl SystemNoticeCatalog {
         if let Some(name) = Self::between(context, "", " が即時進行への合意を撤回しました。") {
             return Some(Self::ProgressConsensusRescinded {
                 power: Self::power_by_name(name)?,
+            });
+        }
+        if let Some(rest) = Self::between(context, "開始日時が ", " 時）。") {
+            let (start_at, hour) = rest.split_once(" に変更されました（毎日の更新時刻は ")?;
+            return Some(Self::StartChanged {
+                start_at: start_at.to_string(),
+                first_period_hour: hour.parse().ok()?,
             });
         }
         if let Some(next_update_at) = Self::between(context, "次回更新時刻が ", " に変更されました。") {
@@ -607,6 +635,10 @@ mod tests {
             SystemNoticeCatalog::ProgressConsensusReached,
             SystemNoticeCatalog::NextUpdateAtChanged {
                 next_update_at: "2026-11-27 21:00".to_string(),
+            },
+            SystemNoticeCatalog::StartChanged {
+                start_at: "2026-12-06 21:00".to_string(),
+                first_period_hour: 21,
             },
             SystemNoticeCatalog::PowerReturned { power: Power::Italy },
         ]

@@ -25,6 +25,8 @@ use super::SetProgressConsensusError;
 use super::SetProgressConsensusRequestValidationError;
 use super::SetProgressModeError;
 use super::SetProgressModeRequestValidationError;
+use super::SetStartError;
+use super::SetStartRequestValidationError;
 use super::SetTerritoryError;
 use super::SetTerritoryRequestValidationError;
 use super::SetUnitError;
@@ -680,6 +682,72 @@ impl SetNextUpdateAtHandlerError {
             }
             Self::Service(SetNextUpdateAtError::Forbidden(message))
             | Self::Service(SetNextUpdateAtError::InvalidRequest(message)) => message.clone(),
+            Self::Service(error) => error.to_string(),
+        }
+    }
+}
+
+///
+/// 開始日・更新時刻変更リクエストハンドラのエラーの列挙体
+///
+#[derive(Debug)]
+pub(crate) enum SetStartHandlerError {
+    InvalidRequest(SetStartRequestValidationError),
+    Service(SetStartError),
+}
+
+/// 開始日・更新時刻変更リクエストハンドラのエラーの列挙体の実装
+impl SetStartHandlerError {
+    pub(crate) fn status(&self) -> StatusCode {
+        match self {
+            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Service(SetStartError::Unauthorized) => StatusCode::UNAUTHORIZED,
+            Self::Service(SetStartError::NotFound) => StatusCode::NOT_FOUND,
+            Self::Service(SetStartError::Forbidden(_)) => StatusCode::FORBIDDEN,
+            Self::Service(SetStartError::InvalidRequest(_)) => StatusCode::BAD_REQUEST,
+            Self::Service(SetStartError::TooSoon) => StatusCode::BAD_REQUEST,
+            Self::Service(SetStartError::Repository(_)) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::Service(SetStartError::Unauthorized) => "unauthorized",
+            Self::Service(SetStartError::NotFound) => "not_found",
+            Self::Service(SetStartError::Forbidden(_)) => "forbidden",
+            Self::Service(SetStartError::InvalidRequest(_)) => "invalid_request",
+            Self::Service(SetStartError::TooSoon) => "next_update_too_soon",
+            Self::Service(SetStartError::Repository(_)) => "repository_error",
+        }
+    }
+
+    pub(crate) fn to_api_error_response(&self) -> ApiErrorResponse {
+        ApiErrorResponse {
+            code: self.code(),
+            message: self.message(),
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::InvalidRequest(SetStartRequestValidationError::MissingAuthorization) => {
+                "authorization header is required".to_string()
+            }
+            Self::InvalidRequest(SetStartRequestValidationError::InvalidAuthorizationScheme) => {
+                "authorization must start with 'Bearer <token>'".to_string()
+            }
+            Self::InvalidRequest(SetStartRequestValidationError::MissingAccessToken) => "access token is required".to_string(),
+            Self::InvalidRequest(SetStartRequestValidationError::InvalidGameUuid) => "game_uuid is invalid".to_string(),
+            Self::InvalidRequest(SetStartRequestValidationError::InvalidStartDate) => {
+                "start_date must be in 'YYYY-MM-DD' format".to_string()
+            }
+            Self::InvalidRequest(SetStartRequestValidationError::InvalidFirstPeriodHour) => {
+                "first_period_hour must be between 0 and 23".to_string()
+            }
+            Self::Service(SetStartError::Forbidden(message)) | Self::Service(SetStartError::InvalidRequest(message)) => {
+                message.clone()
+            }
             Self::Service(error) => error.to_string(),
         }
     }
