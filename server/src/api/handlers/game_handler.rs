@@ -1389,6 +1389,7 @@ where
                 },
                 player_count: game.player_count,
                 is_owner: viewer_user_uuid.is_some() && game.owner_user_uuid == viewer_user_uuid,
+                is_private: game.is_private,
             }
         })
         .collect();
@@ -2641,6 +2642,7 @@ mod tests {
             player_count: game.players.len() as u64,
             season_label: game.current_season_label(),
             owner_user_uuid: game.players.iter().find(|p| p.is_owner).map(|p| p.user_uuid),
+            is_private: game.keyword.is_some(),
         }
     }
 
@@ -4683,6 +4685,39 @@ mod tests {
 
         assert_eq!(response.games.len(), 1);
         response.games[0].is_owner
+    }
+
+    #[test]
+    fn handle_get_games_returns_is_private_without_keyword() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![user_record_for_is_owner_tests(1, owner_uuid, "alice")]);
+        let mut private = build_game_for_get_games_tests(uuid::Uuid::now_v7(), owner_uuid, GameStatus::InProgress);
+        private.keyword = Some("secret-keyword".to_string());
+        let public = build_game_for_get_games_tests(uuid::Uuid::now_v7(), owner_uuid, GameStatus::InProgress);
+        let (private_uuid, public_uuid) = (private.uuid, public.uuid);
+        let game_repository = InMemoryGameRepository::new_with_games(vec![private, public]);
+        let service = GameService::new(user_repository, game_repository);
+
+        let response = handle_get_games(
+            &service,
+            GetGamesRequest {
+                authorization: None,
+                status: None,
+                user: None,
+                page: 1,
+                per_page: 20,
+            },
+        )
+        .expect("should succeed");
+
+        let is_private_of = |uuid| response.games.iter().find(|g| g.game_uuid == uuid).expect("game").is_private;
+        assert!(is_private_of(private_uuid));
+        assert!(!is_private_of(public_uuid));
+
+        let json = serde_json::to_string(&response).expect("serialize");
+        assert!(json.contains("\"is_private\":true"), "json: {}", json);
+        assert!(!json.contains("secret-keyword"), "json: {}", json);
+        assert!(!json.contains("keyword"), "json: {}", json);
     }
 
     #[test]
