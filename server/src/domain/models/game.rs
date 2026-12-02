@@ -143,6 +143,26 @@ impl Game {
         Self::ceil_to_5_minutes(raw_next_update)
     }
 
+    ///
+    /// 現在のフェイズの期限が `next_update` だったときの、その次のメインフェイズの期限を計算する
+    ///
+    /// - 撤退・調整フェイズは起きないものとして計算する。
+    /// - 合意進行の卓は、合意が成立せず期限切れで進んだものとして計算する。
+    /// - 開戦前夜なら 1901 年春のメインフェイズの期限を返す。
+    /// - 感想戦（そのあとのフェイズがない）や撤退・調整フェイズ中は `None` を返す。
+    ///
+    pub(crate) fn calculate_following_main_update(&self, next_update: NaiveDateTime) -> Option<NaiveDateTime> {
+        let current_phase = self.phases.last()?;
+        let following_phase = match current_phase.kind {
+            PhaseKind::Ready(_) | PhaseKind::FallMain(_) => Phase::new_spring_main(current_phase.year, current_phase.index),
+            PhaseKind::SpringMain(_) => Phase::new_fall_main(current_phase.year, current_phase.index),
+            PhaseKind::SpringRetreat(_) | PhaseKind::FallRetreat(_) | PhaseKind::Adjustment(_) | PhaseKind::Debrief(_) => {
+                return None;
+            }
+        };
+        Some(self.calculate_next_update(next_update, &following_phase))
+    }
+
     /// 次のフェイズの更新予定日時を、前回の更新予定日時の翌日の first_period_hour 時に切り上げる
     fn next_day_at_first_period_hour(previous_next_update: NaiveDateTime, first_period_hour: u8) -> NaiveDateTime {
         let jst = FixedOffset::east_opt(9 * 60 * 60).expect("JST offset should be valid");
@@ -362,5 +382,67 @@ mod tests {
                 .and_hms_opt(14, 35, 0)
                 .expect("valid datetime")
         );
+    }
+
+    fn regulation_of(progress_mode: ProgressMode, duration_type: DurationType) -> Regulation {
+        Regulation::new(FaceType::Girls, progress_mode, duration_type, valid_date(), 21).expect("valid regulation")
+    }
+
+    fn utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> NaiveDateTime {
+        chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .expect("valid date")
+            .and_hms_opt(h, min, 0)
+            .expect("valid datetime")
+    }
+
+    #[test]
+    fn calculate_following_main_update_uses_next_day_first_period_hour_for_scheduled_normal() {
+        let mut game = sample_game(regulation_of(ProgressMode::Scheduled, DurationType::Normal));
+        game.phases = vec![Phase::new_spring_main(1900, 0)];
+
+        // 2026-04-22 21:30 JST（12:30 UTC）→ 翌日 2026-04-23 21:00 JST（12:00 UTC）
+        let following = game.calculate_following_main_update(utc(2026, 4, 22, 12, 30));
+
+        assert_eq!(following, Some(utc(2026, 4, 23, 12, 0)));
+    }
+
+    #[test]
+    fn calculate_following_main_update_uses_24_hours_for_consensus_normal() {
+        let mut game = sample_game(regulation_of(ProgressMode::Consensus, DurationType::Normal));
+        game.phases = vec![Phase::new_fall_main(1901, 1)];
+
+        let following = game.calculate_following_main_update(utc(2026, 4, 22, 12, 30));
+
+        assert_eq!(following, Some(utc(2026, 4, 23, 12, 30)));
+    }
+
+    #[test]
+    fn calculate_following_main_update_uses_30_minutes_for_short() {
+        let mut game = sample_game(regulation_of(ProgressMode::Scheduled, DurationType::Short));
+        game.phases = vec![Phase::new_spring_main(1900, 0)];
+
+        let following = game.calculate_following_main_update(utc(2026, 4, 22, 12, 30));
+
+        assert_eq!(following, Some(utc(2026, 4, 22, 13, 0)));
+    }
+
+    #[test]
+    fn calculate_following_main_update_returns_spring_1901_deadline_on_ready() {
+        let game = sample_game(regulation_of(ProgressMode::Scheduled, DurationType::Normal));
+
+        let following = game.calculate_following_main_update(utc(2026, 4, 22, 12, 30));
+
+        assert_eq!(following, Some(utc(2026, 4, 23, 12, 0)));
+    }
+
+    #[test]
+    fn calculate_following_main_update_returns_none_on_debrief_and_sub_phases() {
+        let mut game = sample_game(regulation_of(ProgressMode::Scheduled, DurationType::Normal));
+
+        game.phases = vec![Phase::new_debrief(1901, 1)];
+        assert_eq!(game.calculate_following_main_update(utc(2026, 4, 22, 12, 30)), None);
+
+        game.phases = vec![Phase::new_spring_retreat(1901, 1)];
+        assert_eq!(game.calculate_following_main_update(utc(2026, 4, 22, 12, 30)), None);
     }
 }

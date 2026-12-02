@@ -41,6 +41,9 @@ use strum::IntoEnumIterator;
 // definitions
 // ============================================================================
 
+/// 次回更新時刻を変更するとき、変更後の時刻が現在時刻から何分より後でなければならないか
+const NEXT_UPDATE_AT_MIN_LEAD_MINUTES: i64 = 30;
+
 ///
 /// 新卓作成コマンドの構造体
 ///
@@ -210,6 +213,8 @@ pub(crate) struct SetNextUpdateAtCommand {
     pub game_uuid: Uuid,
     pub next_update_at: String,
     pub season: String,
+    /// true なら検証と試算だけをして保存しない
+    pub dry_run: bool,
 }
 
 ///
@@ -219,6 +224,9 @@ pub(crate) struct SetNextUpdateAtCommand {
 pub(crate) struct SetNextUpdateAtResult {
     pub game: Game,
     pub next_update_at_jst: String,
+    /// 変更後の次回更新時刻で今のフェイズが進んだときの、その次のメインフェイズの期限（JST）
+    pub following_update_at_jst: Option<String>,
+    /// 卓を保存したかどうか（同じ時刻・dry_run のときは false）
     pub changed: bool,
 }
 
@@ -543,11 +551,26 @@ where
     }
 
     ///
-    /// 卓主権限で次回更新時刻を変更する
+    /// 卓主権限で次回更新時刻を変更する（延長・前倒し）
     ///
     pub(crate) fn set_next_update_at(
         &self,
         command: SetNextUpdateAtCommand,
+    ) -> Result<SetNextUpdateAtResult, SetNextUpdateAtError> {
+        self.set_next_update_at_at(command, chrono::Utc::now().naive_utc())
+    }
+
+    ///
+    /// 卓主権限で次回更新時刻を変更する（現在時刻 `now`（UTC）を指定する版）
+    ///
+    /// - 開戦前夜・メインフェイズ・感想戦の間だけ変更できる。
+    /// - 変更後の時刻が `now + 30 分` 以前なら `TooSoon` を返す（同じ時刻なら何もせずに成功する）。
+    /// - `dry_run` なら検証と試算だけをして保存しない。
+    ///
+    pub(crate) fn set_next_update_at_at(
+        &self,
+        command: SetNextUpdateAtCommand,
+        now: chrono::NaiveDateTime,
     ) -> Result<SetNextUpdateAtResult, SetNextUpdateAtError> {
         if command.access_token.is_empty() {
             return Err(SetNextUpdateAtError::Unauthorized);
@@ -577,11 +600,14 @@ where
 
         let is_allowed_phase = matches!(
             latest_phase.kind,
-            crate::domain::PhaseKind::Ready(_) | crate::domain::PhaseKind::SpringMain(_) | crate::domain::PhaseKind::FallMain(_)
+            crate::domain::PhaseKind::Ready(_)
+                | crate::domain::PhaseKind::SpringMain(_)
+                | crate::domain::PhaseKind::FallMain(_)
+                | crate::domain::PhaseKind::Debrief(_)
         );
         if !is_allowed_phase {
             return Err(SetNextUpdateAtError::Forbidden(
-                "next_update_at can only be changed during a ready or main phase".to_string(),
+                "next_update_at can only be changed during a ready, main or debrief phase".to_string(),
             ));
         }
 
@@ -614,16 +640,31 @@ where
             .with_timezone(&chrono::Utc)
             .naive_utc();
 
-        if new_next_update < current_next_update {
-            return Err(SetNextUpdateAtError::InvalidRequest(
-                "new next_update_at must not be earlier than the current next_update_at".to_string(),
-            ));
-        }
+        let following_update_at_jst = game.calculate_following_main_update(new_next_update).map(|naive_utc| {
+            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive_utc, chrono::Utc)
+                .with_timezone(&jst)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        });
 
         if new_next_update == current_next_update {
             return Ok(SetNextUpdateAtResult {
                 game,
                 next_update_at_jst: command.next_update_at,
+                following_update_at_jst,
+                changed: false,
+            });
+        }
+
+        if new_next_update <= now + chrono::Duration::minutes(NEXT_UPDATE_AT_MIN_LEAD_MINUTES) {
+            return Err(SetNextUpdateAtError::TooSoon);
+        }
+
+        if command.dry_run {
+            return Ok(SetNextUpdateAtResult {
+                game,
+                next_update_at_jst: command.next_update_at,
+                following_update_at_jst,
                 changed: false,
             });
         }
@@ -638,6 +679,7 @@ where
         Ok(SetNextUpdateAtResult {
             game: updated_game,
             next_update_at_jst: command.next_update_at,
+            following_update_at_jst,
             changed: true,
         })
     }
@@ -1304,8 +1346,15 @@ mod tests {
             Ok(self.active_games.borrow().iter().find(|g| g.uuid == game_uuid).cloned())
         }
 
-        fn find_progress_candidates(&self, _now: chrono::NaiveDateTime) -> Result<Vec<Uuid>, RepositoryError> {
-            Ok(Vec::new())
+        fn find_progress_candidates(&self, now: chrono::NaiveDateTime) -> Result<Vec<Uuid>, RepositoryError> {
+            Ok(self
+                .active_games
+                .borrow()
+                .iter()
+                .filter(|game| game.status != GameStatus::Closed && game.status != GameStatus::Aborted)
+                .filter(|game| game.next_update_at.is_some_and(|next_update| next_update <= now))
+                .map(|game| game.uuid)
+                .collect())
         }
 
         fn exists_active_game_for_user(&self, user_uuid: Uuid) -> Result<bool, RepositoryError> {
@@ -3105,6 +3154,7 @@ mod tests {
                 game_uuid,
                 next_update_at: target_jst_str.to_string(),
                 season: "1901s".to_string(),
+                dry_run: false,
             })
             .expect("no-op should succeed");
 
@@ -3142,6 +3192,7 @@ mod tests {
                 game_uuid,
                 next_update_at: new_jst_str.to_string(),
                 season: "1901s".to_string(),
+                dry_run: false,
             })
             .expect("update should succeed");
 
@@ -3158,6 +3209,215 @@ mod tests {
             .with_timezone(&Utc)
             .naive_utc();
         assert_eq!(updated.next_update_at, Some(expected_new_utc));
+    }
+
+    /// JST の "YYYY-MM-DD HH:MM" を UTC の NaiveDateTime に変換する（テスト用）
+    fn jst_to_utc(jst_str: &str) -> chrono::NaiveDateTime {
+        let jst = chrono::FixedOffset::east_opt(9 * 3600).expect("valid JST offset");
+        jst.from_local_datetime(&chrono::NaiveDateTime::parse_from_str(jst_str, "%Y-%m-%d %H:%M").expect("valid datetime"))
+            .single()
+            .expect("non-ambiguous JST")
+            .with_timezone(&Utc)
+            .naive_utc()
+    }
+
+    /// 現在のフェイズの次回更新時刻を `current_jst` にした卓で、`new_jst` への変更を試す（現在時刻は 2099-06-15 12:00 JST）
+    fn run_set_next_update_at(
+        game: Game,
+        current_jst: &str,
+        new_jst: &str,
+        season: &str,
+        dry_run: bool,
+    ) -> (Result<SetNextUpdateAtResult, SetNextUpdateAtError>, InMemoryGameRepository) {
+        let owner_uuid = game
+            .players
+            .iter()
+            .find(|p| p.is_owner)
+            .expect("owner should exist")
+            .user_uuid;
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record(owner_uuid)]);
+        let mut game = game;
+        game.next_update_at = Some(jst_to_utc(current_jst));
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new(vec![game]);
+        let service = GameService::new(user_repository, game_repository.clone());
+
+        let result = service.set_next_update_at_at(
+            SetNextUpdateAtCommand {
+                access_token: "token-owner".to_string(),
+                game_uuid,
+                next_update_at: new_jst.to_string(),
+                season: season.to_string(),
+                dry_run,
+            },
+            jst_to_utc("2099-06-15 12:00"),
+        );
+        (result, game_repository)
+    }
+
+    fn sample_debrief_game(owner_uuid: Uuid) -> Game {
+        let mut game = sample_in_progress_game(owner_uuid);
+        let last = game.phases.last().unwrap().clone();
+        game.phases.push(Phase::new_debrief(last.year, last.index));
+        game.status = GameStatus::Draw;
+        game.is_draw = true;
+        game
+    }
+
+    #[test]
+    fn set_next_update_at_allows_shortening_and_extending_in_main_phase() {
+        for (new_jst, expected_following) in [
+            ("2099-06-15 13:00", "2099-06-15 13:30"),
+            ("2099-06-15 15:00", "2099-06-15 15:30"),
+        ] {
+            let game = sample_in_progress_game(Uuid::now_v7());
+            let (result, repository) = run_set_next_update_at(game, "2099-06-15 14:00", new_jst, "1901s", false);
+
+            let result = result.expect("update should succeed");
+            assert!(result.changed);
+            assert_eq!(result.next_update_at_jst, new_jst);
+            assert_eq!(result.following_update_at_jst.as_deref(), Some(expected_following));
+            let updated = repository.updated_first().expect("update should be called");
+            assert_eq!(updated.next_update_at, Some(jst_to_utc(new_jst)));
+        }
+    }
+
+    #[test]
+    fn set_next_update_at_allows_shortening_and_extending_in_ready_phase() {
+        // 開戦前夜の次は 1901 年春のメインフェイズ（短期なので 30 分後）
+        for (new_jst, expected_following) in [
+            ("2099-06-15 13:00", "2099-06-15 13:30"),
+            ("2099-06-15 15:00", "2099-06-15 15:30"),
+        ] {
+            let game = sample_preparing_game(Uuid::now_v7());
+            let (result, repository) = run_set_next_update_at(game, "2099-06-15 14:00", new_jst, "ready", false);
+
+            let result = result.expect("update should succeed");
+            assert!(result.changed);
+            assert_eq!(result.following_update_at_jst.as_deref(), Some(expected_following));
+            assert_eq!(
+                repository.updated_first().expect("update should be called").next_update_at,
+                Some(jst_to_utc(new_jst))
+            );
+        }
+    }
+
+    #[test]
+    fn set_next_update_at_allows_shortening_and_extending_in_debrief_phase() {
+        for new_jst in ["2099-06-15 13:00", "2099-06-15 15:00"] {
+            let game = sample_debrief_game(Uuid::now_v7());
+            let (result, repository) = run_set_next_update_at(game, "2099-06-15 14:00", new_jst, "debrief", false);
+
+            let result = result.expect("update should succeed");
+            assert!(result.changed);
+            assert_eq!(result.following_update_at_jst, None, "debrief has no following phase");
+            assert_eq!(
+                repository.updated_first().expect("update should be called").next_update_at,
+                Some(jst_to_utc(new_jst))
+            );
+        }
+    }
+
+    #[test]
+    fn set_next_update_at_rejects_time_within_30_minutes_from_now() {
+        // 前倒し（14:00 → 12:30）・延長（12:10 → 12:30）とも、現在時刻 12:00 + 30 分以前なのでエラー
+        for current_jst in ["2099-06-15 14:00", "2099-06-15 12:10"] {
+            let game = sample_in_progress_game(Uuid::now_v7());
+            let (result, repository) = run_set_next_update_at(game, current_jst, "2099-06-15 12:30", "1901s", false);
+
+            assert!(matches!(result, Err(SetNextUpdateAtError::TooSoon)));
+            assert!(repository.updated_first().is_none());
+        }
+
+        // 30 分より後なら成功する
+        let game = sample_in_progress_game(Uuid::now_v7());
+        let (result, _) = run_set_next_update_at(game, "2099-06-15 14:00", "2099-06-15 12:35", "1901s", false);
+        assert!(result.expect("should succeed").changed);
+    }
+
+    #[test]
+    fn set_next_update_at_returns_noop_for_same_time_even_within_30_minutes() {
+        let game = sample_in_progress_game(Uuid::now_v7());
+        let (result, repository) = run_set_next_update_at(game, "2099-06-15 12:15", "2099-06-15 12:15", "1901s", false);
+
+        let result = result.expect("no-op should succeed");
+        assert!(!result.changed);
+        assert!(repository.updated_first().is_none());
+    }
+
+    #[test]
+    fn set_next_update_at_rejects_retreat_phase() {
+        let mut game = sample_in_progress_game(Uuid::now_v7());
+        let last = game.phases.last().unwrap().clone();
+        game.phases.push(Phase::new_spring_retreat(last.year, last.index));
+        let (result, repository) = run_set_next_update_at(game, "2099-06-15 14:00", "2099-06-15 15:00", "1901s", false);
+
+        assert!(matches!(result, Err(SetNextUpdateAtError::Forbidden(_))));
+        assert!(repository.updated_first().is_none());
+    }
+
+    #[test]
+    fn set_next_update_at_dry_run_does_not_save() {
+        let game = sample_in_progress_game(Uuid::now_v7());
+        let (result, repository) = run_set_next_update_at(game, "2099-06-15 14:00", "2099-06-15 13:00", "1901s", true);
+
+        let result = result.expect("dry run should succeed");
+        assert!(!result.changed);
+        assert_eq!(result.next_update_at_jst, "2099-06-15 13:00");
+        assert_eq!(result.following_update_at_jst.as_deref(), Some("2099-06-15 13:30"));
+        assert!(repository.updated_first().is_none(), "dry run must not save");
+    }
+
+    #[test]
+    fn set_next_update_at_dry_run_returns_same_errors_as_save() {
+        let game = sample_in_progress_game(Uuid::now_v7());
+        let (result, _) = run_set_next_update_at(game, "2099-06-15 14:00", "2099-06-15 12:30", "1901s", true);
+
+        assert!(matches!(result, Err(SetNextUpdateAtError::TooSoon)));
+    }
+
+    #[test]
+    fn set_next_update_at_closes_debrief_game_at_shortened_time() {
+        let owner_uuid = Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record(owner_uuid)]);
+        let mut game = sample_debrief_game(owner_uuid);
+        let real_now = Utc::now().naive_utc();
+        game.next_update_at = Some(real_now + chrono::Duration::hours(10));
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new(vec![game]);
+        let service = GameService::new(user_repository.clone(), game_repository.clone());
+
+        // 1 時間前を「現在時刻」として、今から 25 分前（＝その時点から 35 分後）に前倒しする
+        let pretended_now = real_now - chrono::Duration::hours(1);
+        let jst = chrono::FixedOffset::east_opt(9 * 3600).unwrap();
+        let target =
+            DateTime::<Utc>::from_naive_utc_and_offset(real_now - chrono::Duration::minutes(25), Utc).with_timezone(&jst);
+        let target_str = format!(
+            "{} {:02}:{:02}",
+            target.format("%Y-%m-%d"),
+            target.hour(),
+            target.minute() / 5 * 5
+        );
+        service
+            .set_next_update_at_at(
+                SetNextUpdateAtCommand {
+                    access_token: "token-owner".to_string(),
+                    game_uuid,
+                    next_update_at: target_str,
+                    season: "debrief".to_string(),
+                    dry_run: false,
+                },
+                pretended_now,
+            )
+            .expect("shortening debrief should succeed");
+
+        let progression = GameProgressionService::new(user_repository, game_repository.clone());
+        let result = progression.progress_games().expect("progress should succeed");
+
+        assert!(result.0.contains(&game_uuid), "game should be progressed");
+        let closed = game_repository.find_by_uuid(game_uuid).unwrap().expect("game should exist");
+        assert_eq!(closed.status, GameStatus::Closed);
+        assert_eq!(closed.next_update_at, None);
     }
 
     // ============================================================================

@@ -143,6 +143,7 @@ pub(crate) struct SetProgressConsensusResponse {
 pub(crate) struct SetNextUpdateAtResponse {
     pub game_uuid: Uuid,
     pub next_update_at: String,
+    pub following_update_at: Option<String>,
 }
 
 ///

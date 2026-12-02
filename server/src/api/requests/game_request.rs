@@ -366,6 +366,8 @@ impl SetProgressConsensusRequest {
 pub(crate) struct SetNextUpdateAtRequestBody {
     pub next_update_at: String,
     pub season: String,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 ///
@@ -377,6 +379,7 @@ pub(crate) struct SetNextUpdateAtRequest {
     pub game_uuid: Uuid,
     pub next_update_at: String,
     pub season: String,
+    pub dry_run: bool,
 }
 
 /// 次回更新時刻変更リクエストの構造体の実装
@@ -395,7 +398,7 @@ impl SetNextUpdateAtRequest {
             return Err(SetNextUpdateAtRequestValidationError::MissingAccessToken);
         }
 
-        if !is_valid_season_or_ready(&self.season) {
+        if !self.season.eq_ignore_ascii_case("debrief") && !is_valid_season_or_ready(&self.season) {
             return Err(SetNextUpdateAtRequestValidationError::InvalidSeason);
         }
 

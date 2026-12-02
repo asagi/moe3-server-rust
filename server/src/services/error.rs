@@ -402,6 +402,7 @@ pub(crate) enum SetNextUpdateAtError {
     NotFound,
     Forbidden(String),
     InvalidRequest(String),
+    TooSoon,
     PhaseConflict,
     Repository(RepositoryError),
 }
@@ -417,6 +418,7 @@ impl fmt::Display for SetNextUpdateAtError {
             Self::NotFound => write!(f, "game not found"),
             Self::Forbidden(message) => write!(f, "forbidden: {}", message),
             Self::InvalidRequest(message) => write!(f, "invalid request: {}", message),
+            Self::TooSoon => write!(f, "next_update_at must be more than 30 minutes after now"),
             Self::PhaseConflict => write!(f, "phase has changed since this request was issued"),
             Self::Repository(error) => write!(f, "repository error: {}", error),
         }
