@@ -75,6 +75,8 @@ pub(crate) use services::SetProgressConsensusCommand;
 pub(crate) use services::SetProgressConsensusError;
 pub(crate) use services::SetProgressModeCommand;
 pub(crate) use services::SetProgressModeError;
+pub(crate) use services::SetStartCommand;
+pub(crate) use services::SetStartError;
 pub(crate) use services::SetTerritoryCommand;
 pub(crate) use services::SetTerritoryError;
 pub(crate) use services::SetUnitCommand;

@@ -3,7 +3,8 @@
 ## 概要
 
 - 卓主が自分の卓の次回更新時刻 `next_update_at` を変更する（延長・前倒し）API
-- 本 API は開戦前夜（`ready`）・メインフェイズ・感想戦の間だけ実行できる
+- 本 API はメインフェイズ・感想戦の間だけ実行できる
+- 開戦前夜（募集中・開始待ち）は本 API では変えられない（`403 forbidden`）。開始日と更新時刻をまとめて変える [`PUT /admin/games/:game_uuid/start`](./admin-games-start__put.md) を使う
 - 感想戦の `next_update_at` は卓を閉じる時刻なので、変えるとその時刻に卓が閉じる
 - リクエストが成功して時刻が変わった場合、システムメッセージをメッセージ DB に追記する
 - `dry_run: true` を指定すると、検証だけをして保存せずに、変更の結果（その次のメインフェイズの期限）を返す。確定前の確認ダイアログに使う
@@ -31,7 +32,7 @@
 
 ### 必須パラメータ
 
-- `season` (`string`): 現在シーズン（例: `"ready"`, `"1901s"`, `"1903f"`, `"debrief"`）
+- `season` (`string`): 現在シーズン（例: `"1901s"`, `"1903f"`, `"debrief"`）
 - `next_update_at` (`string`): 変更後の次回更新時刻（`YYYY-MM-DD HH:MM`、JST）
 
 ### 任意パラメータ
@@ -79,7 +80,6 @@
 
 - [更新期限の計算](../regulation.md#更新期限の計算)と同じ規則で計算する
 - 撤退・調整フェイズは起きないものとして計算する
-- 開戦前夜なら、1901 年春のメインフェイズの期限
 - 感想戦なら、そのあとのフェイズはない（卓が閉じる）ので `null`
 - 合意進行の卓は、合意が成立せず期限切れで進んだものとして計算する
 - 例（変更後の `next_update_at` が `2099-06-15 14:00` の場合）
@@ -108,7 +108,7 @@
 | 400             | `invalid_request`      | リクエスト形式不正（ヘッダ欠落、season 形式不正、日時形式不正、5 分刻みでないなど） |
 | 400             | `next_update_too_soon` | 変更後の `next_update_at` が現在時刻 + 30 分以前                                    |
 | 401             | `unauthorized`         | アクセストークンが無効または未指定                                                  |
-| 403             | `forbidden`            | 卓主以外、または開戦前夜・メインフェイズ・感想戦以外（撤退・調整）での実行          |
+| 403             | `forbidden`            | 卓主以外、またはメインフェイズ・感想戦以外（開戦前夜・撤退・調整）での実行          |
 | 404             | `not_found`            | 指定 `game_uuid` の卓が存在しない                                                   |
 | 409             | `phase_conflict`       | リクエストの `season` とサーバー側の現在シーズンが不一致                            |
 | 500             | `repository_error`     | DB 操作エラー                                                                       |
@@ -118,8 +118,9 @@
 ## ビジネスルール
 
 - 卓主のみ実行可能
-- 実行可能フェイズ: `Ready` / `SpringMain` / `FallMain` / `Debrief`
-- `season` は `"ready"` / `"debrief"` または `"YYYYs"` / `"YYYYf"`（英字の大小文字は許容）
+- 実行可能フェイズ: `SpringMain` / `FallMain` / `Debrief`
+  - 開戦前夜（`Ready`）は、開始日時だけを変えると毎日の更新時刻（`first_period_hour`）とずれるため、本 API では変えられない（[`PUT /admin/games/:game_uuid/start`](./admin-games-start__put.md) を使う）
+- `season` は `"debrief"` または `"YYYYs"` / `"YYYYf"`（英字の大小文字は許容）
 - `next_update_at` は `YYYY-MM-DD HH:MM`（JST）形式
 - `next_update_at` の分（MM）は 5 分刻み
 - 延長も前倒しもできる（卓の種類によらず同じ）

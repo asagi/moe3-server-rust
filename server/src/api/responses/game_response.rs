@@ -147,6 +147,17 @@ pub(crate) struct SetNextUpdateAtResponse {
 }
 
 ///
+/// 開始日・更新時刻変更レスポンスの構造体
+///
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct SetStartResponse {
+    pub game_uuid: Uuid,
+    pub start_at: String,
+    pub next_update_at: String,
+    pub following_update_at: Option<String>,
+}
+
+///
 /// 卓一覧レスポンスのレギュレーション構造体
 ///
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

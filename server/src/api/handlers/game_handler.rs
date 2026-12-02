@@ -78,6 +78,12 @@ use super::SetProgressModeRequest;
 use super::SetProgressModeRequestBody;
 use super::SetProgressModeRequestValidationError;
 use super::SetProgressModeResponse;
+use super::SetStartCommand;
+use super::SetStartHandlerError;
+use super::SetStartRequest;
+use super::SetStartRequestBody;
+use super::SetStartRequestValidationError;
+use super::SetStartResponse;
 use super::SetTerritoryCommand;
 use super::SetTerritoryError;
 use super::SetTerritoryHandlerError;
@@ -1250,6 +1256,107 @@ where
     Ok(SetNextUpdateAtResponse {
         game_uuid: result.game.uuid,
         next_update_at: result.next_update_at_jst,
+        following_update_at: result.following_update_at_jst,
+    })
+}
+
+///
+/// 開始日・更新時刻変更リクエスト Axum ハンドラ関数
+///
+pub(crate) async fn put_admin_games_start<U, G, D>(
+    State(state): State<AppState<U, G, D>>,
+    Path(game_uuid_str): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SetStartRequestBody>,
+) -> impl IntoResponse
+where
+    U: UserRepository + Send + Sync + 'static,
+    G: GameRepository + Send + Sync + 'static,
+    D: DiscordIdentityProvider + Send + Sync + 'static,
+{
+    let game_uuid = match game_uuid_str.parse::<Uuid>() {
+        Ok(uuid) => uuid,
+        Err(_) => {
+            let error = SetStartHandlerError::InvalidRequest(SetStartRequestValidationError::InvalidGameUuid);
+            return (error.status(), Json(error.to_api_error_response())).into_response();
+        }
+    };
+
+    let authorization = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let request = SetStartRequest {
+        authorization,
+        game_uuid,
+        start_date: body.start_date,
+        first_period_hour: body.first_period_hour,
+        dry_run: body.dry_run,
+    };
+
+    let state_clone = state.clone();
+
+    let _game_update_guard = state.game_update_lock.lock().await;
+    let result = tokio::task::spawn_blocking(move || {
+        match handle_set_start(&state_clone.game_service, state_clone.message_repository.as_ref(), request) {
+            Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+            Err(error) => (error.status(), Json(error.to_api_error_response())).into_response(),
+        }
+    })
+    .await;
+    drop(_game_update_guard);
+    match result {
+        Ok(response) => response,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// 開始日・更新時刻変更リクエストハンドラ関数
+fn handle_set_start<U, G>(
+    service: &GameService<U, G>,
+    message_repository: &SqliteMessageRepository,
+    request: SetStartRequest,
+) -> Result<SetStartResponse, SetStartHandlerError>
+where
+    U: UserRepository,
+    G: GameRepository,
+{
+    let (start_date, first_period_hour) = request.validate().map_err(SetStartHandlerError::InvalidRequest)?;
+
+    let authorization = request.authorization.trim();
+    let access_token = authorization[7..].trim().to_string();
+
+    let result = service
+        .set_start(SetStartCommand {
+            access_token,
+            game_uuid: request.game_uuid,
+            start_date,
+            first_period_hour,
+            dry_run: request.dry_run,
+        })
+        .map_err(SetStartHandlerError::Service)?;
+
+    if result.changed {
+        let turn = result.game.current_turn();
+        if let Err(error) = message_repository.append_start_changed_message(
+            result.game.uuid,
+            &turn,
+            &result.start_at_jst,
+            result.game.regulation.first_period_hour,
+        ) {
+            eprintln!(
+                "failed to persist StartChanged message (game_uuid={}): {}",
+                result.game.uuid, error
+            );
+        }
+    }
+
+    Ok(SetStartResponse {
+        game_uuid: result.game.uuid,
+        start_at: result.start_at_jst.clone(),
+        next_update_at: result.start_at_jst,
         following_update_at: result.following_update_at_jst,
     })
 }
@@ -3742,6 +3849,184 @@ mod tests {
         assert_eq!(response.game_uuid, game_uuid);
         assert_eq!(response.next_update_at, same_time_jst);
         assert!(repo_clone.last_updated().is_none(), "update should not be called for no-op");
+    }
+
+    fn owner_record_for_start_tests(owner_uuid: uuid::Uuid) -> UserRecord {
+        UserRecord {
+            id: 1,
+            uuid: owner_uuid,
+            discord_user_id: "discord-owner".to_string(),
+            username: "owner".to_string(),
+            global_name: None,
+            avatar_hash: None,
+            avatar_url: None,
+            access_token: "token-owner".to_string(),
+            last_access_at: Utc::now(),
+            is_admin: false,
+        }
+    }
+
+    /// 開戦前夜（募集中）の卓。開始は 2099-06-18 0 時（通常・定時進行）
+    fn sample_before_start_game_for_handler(owner_uuid: uuid::Uuid) -> Game {
+        let mut game = sample_in_progress_game_for_handler(owner_uuid);
+        game.phases.truncate(1);
+        game.status = GameStatus::Preparing;
+        game.regulation = crate::domain::Regulation::new(
+            crate::domain::FaceType::Girls,
+            crate::domain::ProgressMode::Scheduled,
+            crate::domain::DurationType::Normal,
+            chrono::NaiveDate::from_ymd_opt(2099, 6, 18).unwrap(),
+            0,
+        )
+        .unwrap();
+        game.next_update_at = Some(
+            chrono::NaiveDate::from_ymd_opt(2099, 6, 17)
+                .unwrap()
+                .and_hms_opt(15, 0, 0)
+                .unwrap(),
+        );
+        game
+    }
+
+    fn start_request(game_uuid: uuid::Uuid, start_date: &str, first_period_hour: i64, dry_run: bool) -> SetStartRequest {
+        SetStartRequest {
+            authorization: "Bearer token-owner".to_string(),
+            game_uuid,
+            start_date: start_date.to_string(),
+            first_period_hour,
+            dry_run,
+        }
+    }
+
+    #[test]
+    fn handle_set_start_updates_and_appends_start_changed_message() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_record_for_start_tests(owner_uuid)]);
+        let game = sample_before_start_game_for_handler(owner_uuid);
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let repo_clone = game_repository.clone();
+        let service = GameService::new(user_repository, game_repository);
+        let message_repository = new_test_message_repository();
+
+        let response = handle_set_start(
+            &service,
+            &message_repository,
+            start_request(game_uuid, "2099-06-20", 21, false),
+        )
+        .expect("should succeed");
+
+        assert_eq!(response.game_uuid, game_uuid);
+        assert_eq!(response.start_at, "2099-06-20 21:00");
+        assert_eq!(response.next_update_at, "2099-06-20 21:00");
+        assert_eq!(response.following_update_at.as_deref(), Some("2099-06-21 21:00"));
+
+        let updated = repo_clone.last_updated().expect("update should be called");
+        assert_eq!(updated.regulation.first_period_hour, 21);
+
+        let messages = message_repository
+            .find_by_game_and_season(game_uuid, "ready", None)
+            .expect("messages should be readable");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].context,
+            "開始日時が 2099-06-20 21:00 に変更されました（毎日の更新時刻は 21 時）。"
+        );
+        let notice = messages[0].notice.as_ref().expect("notice should exist");
+        assert_eq!(notice.notice_type, "start_changed");
+    }
+
+    #[test]
+    fn handle_set_start_dry_run_does_not_save_nor_append_message() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_record_for_start_tests(owner_uuid)]);
+        let game = sample_before_start_game_for_handler(owner_uuid);
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let repo_clone = game_repository.clone();
+        let service = GameService::new(user_repository, game_repository);
+        let message_repository = new_test_message_repository();
+
+        let response = handle_set_start(
+            &service,
+            &message_repository,
+            start_request(game_uuid, "2099-06-20", 21, true),
+        )
+        .expect("dry run should succeed");
+
+        assert_eq!(response.start_at, "2099-06-20 21:00");
+        assert_eq!(response.following_update_at.as_deref(), Some("2099-06-21 21:00"));
+        assert!(repo_clone.last_updated().is_none(), "dry run must not save");
+        assert!(
+            message_repository.find_latest_message_uuid(game_uuid).unwrap().is_none(),
+            "dry run must not append system message"
+        );
+    }
+
+    #[test]
+    fn handle_set_start_rejects_invalid_date_and_hour() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_record_for_start_tests(owner_uuid)]);
+        let game = sample_before_start_game_for_handler(owner_uuid);
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new_with_games(vec![game]));
+        let message_repository = new_test_message_repository();
+
+        for (start_date, hour) in [("2099/06/20", 21), ("2099-06-31", 21), ("2099-06-20", 24), ("2099-06-20", -1)] {
+            let error = handle_set_start(
+                &service,
+                &message_repository,
+                start_request(game_uuid, start_date, hour, false),
+            )
+            .expect_err("should reject invalid input");
+            assert_eq!(error.code(), "invalid_request");
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn handle_set_start_rejects_main_phase_with_forbidden() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_record_for_start_tests(owner_uuid)]);
+        let game = sample_in_progress_game_with_next_update(owner_uuid);
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new_with_games(vec![game]));
+        let message_repository = new_test_message_repository();
+
+        let error = handle_set_start(
+            &service,
+            &message_repository,
+            start_request(game_uuid, "2099-06-20", 21, false),
+        )
+        .expect_err("should reject during main phase");
+
+        assert_eq!(error.code(), "forbidden");
+        assert_eq!(error.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn handle_set_next_update_at_rejects_ready_phase_with_forbidden() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_record_for_start_tests(owner_uuid)]);
+        let game = sample_before_start_game_for_handler(owner_uuid);
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new_with_games(vec![game]));
+        let message_repository = new_test_message_repository();
+
+        let error = handle_set_next_update_at(
+            &service,
+            &message_repository,
+            SetNextUpdateAtRequest {
+                authorization: "Bearer token-owner".to_string(),
+                game_uuid,
+                next_update_at: "2099-06-20 21:00".to_string(),
+                season: "ready".to_string(),
+                dry_run: false,
+            },
+        )
+        .expect_err("should reject during ready phase");
+
+        assert_eq!(error.code(), "forbidden");
     }
 
     #[test]

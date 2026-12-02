@@ -29,6 +29,7 @@ use super::SetDrawProposalError;
 use super::SetNextUpdateAtError;
 use super::SetProgressConsensusError;
 use super::SetProgressModeError;
+use super::SetStartError;
 use super::SetTerritoryError;
 use super::SetUnitError;
 use super::Unit;
@@ -41,8 +42,8 @@ use strum::IntoEnumIterator;
 // definitions
 // ============================================================================
 
-/// 次回更新時刻を変更するとき、変更後の時刻が現在時刻から何分より後でなければならないか
-const NEXT_UPDATE_AT_MIN_LEAD_MINUTES: i64 = 30;
+/// 次回更新時刻・開始日時を変更するとき、変更後の時刻が現在時刻から何分より後でなければならないか
+const MIN_NEXT_UPDATE_LEAD_MINUTES: i64 = 30;
 
 ///
 /// 新卓作成コマンドの構造体
@@ -227,6 +228,35 @@ pub(crate) struct SetNextUpdateAtResult {
     /// 変更後の次回更新時刻で今のフェイズが進んだときの、その次のメインフェイズの期限（JST）
     pub following_update_at_jst: Option<String>,
     /// 卓を保存したかどうか（同じ時刻・dry_run のときは false）
+    pub changed: bool,
+}
+
+///
+/// 開始日・更新時刻変更コマンドの構造体
+///
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SetStartCommand {
+    pub access_token: String,
+    pub game_uuid: Uuid,
+    /// 開始日（JST）
+    pub start_date: chrono::NaiveDate,
+    /// 更新時刻（JST、0〜23 時）
+    pub first_period_hour: u8,
+    /// true なら検証と試算だけをして保存しない
+    pub dry_run: bool,
+}
+
+///
+/// 開始日・更新時刻変更処理結果の構造体
+///
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SetStartResult {
+    pub game: Game,
+    /// 変更後の開始日時（JST の "YYYY-MM-DD HH:MM"。次回更新時刻と同じ）
+    pub start_at_jst: String,
+    /// 1901 年春のメインフェイズの期限（JST）
+    pub following_update_at_jst: Option<String>,
+    /// 卓を保存したかどうか（同じ開始日時・dry_run のときは false）
     pub changed: bool,
 }
 
@@ -598,16 +628,17 @@ where
             .last()
             .ok_or_else(|| SetNextUpdateAtError::Forbidden("game has no phases".to_string()))?;
 
+        // 開戦前夜は開始日と更新時刻をまとめて変える API（set_start）だけで変える
         let is_allowed_phase = matches!(
             latest_phase.kind,
-            crate::domain::PhaseKind::Ready(_)
-                | crate::domain::PhaseKind::SpringMain(_)
+            crate::domain::PhaseKind::SpringMain(_)
                 | crate::domain::PhaseKind::FallMain(_)
                 | crate::domain::PhaseKind::Debrief(_)
         );
         if !is_allowed_phase {
             return Err(SetNextUpdateAtError::Forbidden(
-                "next_update_at can only be changed during a ready, main or debrief phase".to_string(),
+                "next_update_at can only be changed during a main or debrief phase (use the start API before the game starts)"
+                    .to_string(),
             ));
         }
 
@@ -656,7 +687,7 @@ where
             });
         }
 
-        if new_next_update <= now + chrono::Duration::minutes(NEXT_UPDATE_AT_MIN_LEAD_MINUTES) {
+        if new_next_update <= now + chrono::Duration::minutes(MIN_NEXT_UPDATE_LEAD_MINUTES) {
             return Err(SetNextUpdateAtError::TooSoon);
         }
 
@@ -679,6 +710,128 @@ where
         Ok(SetNextUpdateAtResult {
             game: updated_game,
             next_update_at_jst: command.next_update_at,
+            following_update_at_jst,
+            changed: true,
+        })
+    }
+
+    ///
+    /// 卓主権限で、開戦前夜の開始日と更新時刻（first_period_hour）を変更する
+    ///
+    pub(crate) fn set_start(&self, command: SetStartCommand) -> Result<SetStartResult, SetStartError> {
+        self.set_start_at(command, chrono::Utc::now().naive_utc())
+    }
+
+    ///
+    /// 卓主権限で、開戦前夜の開始日と更新時刻を変更する（現在時刻 `now`（UTC）を指定する版）
+    ///
+    /// - 募集中・開始待ち（最新フェイズが開戦前夜）の間だけ変更できる。
+    /// - レギュレーションの `start_date` / `first_period_hour` と、次回更新時刻（＝開始日時）をまとめて変える。
+    /// - 開始日時が `now + 30 分` 以前なら `TooSoon` を返す（今と同じなら何もせずに成功する）。
+    /// - `dry_run` なら検証と試算だけをして保存しない。
+    ///
+    pub(crate) fn set_start_at(
+        &self,
+        command: SetStartCommand,
+        now: chrono::NaiveDateTime,
+    ) -> Result<SetStartResult, SetStartError> {
+        if command.access_token.is_empty() {
+            return Err(SetStartError::Unauthorized);
+        }
+
+        let user = self
+            .user_repository
+            .find_by_access_token(&command.access_token)
+            .map_err(SetStartError::Repository)?
+            .ok_or(SetStartError::Unauthorized)?;
+
+        let game = self
+            .game_repository
+            .find_by_uuid(command.game_uuid)
+            .map_err(SetStartError::Repository)?
+            .ok_or(SetStartError::NotFound)?;
+
+        game.players
+            .iter()
+            .find(|p| p.is_owner && p.user_uuid == user.uuid)
+            .ok_or_else(|| SetStartError::Forbidden("user is not the owner of this game".to_string()))?;
+
+        let is_before_start = matches!(game.status, GameStatus::Preparing | GameStatus::Ready)
+            && game
+                .phases
+                .last()
+                .is_some_and(|phase| matches!(phase.kind, crate::domain::PhaseKind::Ready(_)));
+        if !is_before_start {
+            return Err(SetStartError::Forbidden(
+                "start can only be changed before the game starts".to_string(),
+            ));
+        }
+
+        let regulation = Regulation::new(
+            game.regulation.face_type,
+            game.regulation.progress_mode,
+            game.regulation.duration_type,
+            command.start_date,
+            command.first_period_hour,
+        )
+        .map_err(|error| SetStartError::InvalidRequest(error.to_string()))?;
+
+        let jst = FixedOffset::east_opt(9 * 60 * 60).expect("JST offset should be valid");
+        let start_at_naive_jst = command
+            .start_date
+            .and_hms_opt(u32::from(command.first_period_hour), 0, 0)
+            .expect("first_period_hour is validated in Regulation::new");
+        let new_start = jst
+            .from_local_datetime(&start_at_naive_jst)
+            .single()
+            .expect("JST local datetime should map uniquely")
+            .with_timezone(&chrono::Utc)
+            .naive_utc();
+        let start_at_jst = start_at_naive_jst.format("%Y-%m-%d %H:%M").to_string();
+
+        let mut updated_game = game;
+        let unchanged = updated_game.regulation.start_date == regulation.start_date
+            && updated_game.regulation.first_period_hour == regulation.first_period_hour
+            && updated_game.next_update_at == Some(new_start);
+        updated_game.regulation = regulation;
+        updated_game.next_update_at = Some(new_start);
+
+        let following_update_at_jst = updated_game.calculate_following_main_update(new_start).map(|naive_utc| {
+            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive_utc, chrono::Utc)
+                .with_timezone(&jst)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        });
+
+        if unchanged {
+            return Ok(SetStartResult {
+                game: updated_game,
+                start_at_jst,
+                following_update_at_jst,
+                changed: false,
+            });
+        }
+
+        if new_start <= now + chrono::Duration::minutes(MIN_NEXT_UPDATE_LEAD_MINUTES) {
+            return Err(SetStartError::TooSoon);
+        }
+
+        if command.dry_run {
+            return Ok(SetStartResult {
+                game: updated_game,
+                start_at_jst,
+                following_update_at_jst,
+                changed: false,
+            });
+        }
+
+        self.game_repository
+            .update(&updated_game)
+            .map_err(SetStartError::Repository)?;
+
+        Ok(SetStartResult {
+            game: updated_game,
+            start_at_jst,
             following_update_at_jst,
             changed: true,
         })
@@ -3283,23 +3436,13 @@ mod tests {
     }
 
     #[test]
-    fn set_next_update_at_allows_shortening_and_extending_in_ready_phase() {
-        // 開戦前夜の次は 1901 年春のメインフェイズ（短期なので 30 分後）
-        for (new_jst, expected_following) in [
-            ("2099-06-15 13:00", "2099-06-15 13:30"),
-            ("2099-06-15 15:00", "2099-06-15 15:30"),
-        ] {
-            let game = sample_preparing_game(Uuid::now_v7());
-            let (result, repository) = run_set_next_update_at(game, "2099-06-15 14:00", new_jst, "ready", false);
+    fn set_next_update_at_rejects_ready_phase() {
+        // 開戦前夜は開始日と更新時刻をまとめて変える API（set_start）だけで変える
+        let game = sample_preparing_game(Uuid::now_v7());
+        let (result, repository) = run_set_next_update_at(game, "2099-06-15 14:00", "2099-06-15 15:00", "ready", false);
 
-            let result = result.expect("update should succeed");
-            assert!(result.changed);
-            assert_eq!(result.following_update_at_jst.as_deref(), Some(expected_following));
-            assert_eq!(
-                repository.updated_first().expect("update should be called").next_update_at,
-                Some(jst_to_utc(new_jst))
-            );
-        }
+        assert!(matches!(result, Err(SetNextUpdateAtError::Forbidden(_))));
+        assert!(repository.updated_first().is_none());
     }
 
     #[test]
@@ -3418,6 +3561,178 @@ mod tests {
         let closed = game_repository.find_by_uuid(game_uuid).unwrap().expect("game should exist");
         assert_eq!(closed.status, GameStatus::Closed);
         assert_eq!(closed.next_update_at, None);
+    }
+
+    // ============================================================================
+    // set_start tests
+    // ============================================================================
+
+    /// 通常・定時進行、開始 2099-06-18 0 時の募集中の卓
+    fn sample_before_start_game(owner_uuid: Uuid, status: GameStatus) -> Game {
+        let mut game = sample_preparing_game(owner_uuid);
+        game.status = status;
+        game.regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            chrono::NaiveDate::from_ymd_opt(2099, 6, 18).expect("valid date"),
+            0,
+        )
+        .expect("valid regulation");
+        game.next_update_at = Some(jst_to_utc("2099-06-18 00:00"));
+        game
+    }
+
+    /// 開始日と更新時刻の変更を試す
+    fn run_set_start(
+        game: Game,
+        start_date: (i32, u32, u32),
+        first_period_hour: u8,
+        dry_run: bool,
+        now_jst: &str,
+    ) -> (Result<SetStartResult, SetStartError>, InMemoryGameRepository) {
+        let owner_uuid = game
+            .players
+            .iter()
+            .find(|p| p.is_owner)
+            .expect("owner should exist")
+            .user_uuid;
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record(owner_uuid)]);
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new(vec![game]);
+        let service = GameService::new(user_repository, game_repository.clone());
+
+        let result = service.set_start_at(
+            SetStartCommand {
+                access_token: "token-owner".to_string(),
+                game_uuid,
+                start_date: chrono::NaiveDate::from_ymd_opt(start_date.0, start_date.1, start_date.2).expect("valid date"),
+                first_period_hour,
+                dry_run,
+            },
+            jst_to_utc(now_jst),
+        );
+        (result, game_repository)
+    }
+
+    #[test]
+    fn set_start_changes_start_date_first_period_hour_and_next_update_at_together() {
+        // 募集中・開始待ちのどちらでも、延長も前倒しもできる
+        for status in [GameStatus::Preparing, GameStatus::Ready] {
+            for (start_date, expected_start_at, expected_following) in [
+                ((2099, 6, 20), "2099-06-20 21:00", "2099-06-21 21:00"),
+                ((2099, 6, 16), "2099-06-16 21:00", "2099-06-17 21:00"),
+            ] {
+                let game = sample_before_start_game(Uuid::now_v7(), status);
+                let (result, repository) = run_set_start(game, start_date, 21, false, "2099-06-15 12:00");
+
+                let result = result.expect("update should succeed");
+                assert!(result.changed);
+                assert_eq!(result.start_at_jst, expected_start_at);
+                assert_eq!(result.following_update_at_jst.as_deref(), Some(expected_following));
+
+                let updated = repository.updated_first().expect("update should be called");
+                assert_eq!(
+                    updated.regulation.start_date,
+                    chrono::NaiveDate::from_ymd_opt(start_date.0, start_date.1, start_date.2).unwrap()
+                );
+                assert_eq!(updated.regulation.first_period_hour, 21);
+                assert_eq!(updated.next_update_at, Some(jst_to_utc(expected_start_at)));
+
+                // 1901 年春の期限は、開始日の翌日の新しい更新時刻になる
+                let spring_deadline =
+                    updated.calculate_next_update(updated.next_update_at.unwrap(), &Phase::new_spring_main(1900, 0));
+                assert_eq!(spring_deadline, jst_to_utc(expected_following));
+            }
+        }
+    }
+
+    #[test]
+    fn set_start_rejects_start_within_30_minutes_from_now() {
+        // 開始 2099-06-15 12:00、現在 11:30 → ちょうど 30 分後なのでエラー
+        let game = sample_before_start_game(Uuid::now_v7(), GameStatus::Preparing);
+        let (result, repository) = run_set_start(game, (2099, 6, 15), 12, false, "2099-06-15 11:30");
+
+        assert!(matches!(result, Err(SetStartError::TooSoon)));
+        assert!(repository.updated_first().is_none());
+
+        // 現在 11:25 なら 35 分後なので成功する
+        let game = sample_before_start_game(Uuid::now_v7(), GameStatus::Preparing);
+        let (result, _) = run_set_start(game, (2099, 6, 15), 12, false, "2099-06-15 11:25");
+        assert!(result.expect("should succeed").changed);
+    }
+
+    #[test]
+    fn set_start_returns_noop_for_same_start_even_within_30_minutes() {
+        let game = sample_before_start_game(Uuid::now_v7(), GameStatus::Preparing);
+        let (result, repository) = run_set_start(game, (2099, 6, 18), 0, false, "2099-06-17 23:50");
+
+        let result = result.expect("no-op should succeed");
+        assert!(!result.changed);
+        assert_eq!(result.start_at_jst, "2099-06-18 00:00");
+        assert!(repository.updated_first().is_none());
+    }
+
+    #[test]
+    fn set_start_dry_run_does_not_save() {
+        let game = sample_before_start_game(Uuid::now_v7(), GameStatus::Preparing);
+        let (result, repository) = run_set_start(game, (2099, 6, 20), 21, true, "2099-06-15 12:00");
+
+        let result = result.expect("dry run should succeed");
+        assert!(!result.changed);
+        assert_eq!(result.start_at_jst, "2099-06-20 21:00");
+        assert_eq!(result.following_update_at_jst.as_deref(), Some("2099-06-21 21:00"));
+        assert!(repository.updated_first().is_none(), "dry run must not save");
+    }
+
+    #[test]
+    fn set_start_dry_run_returns_same_errors_as_save() {
+        let game = sample_before_start_game(Uuid::now_v7(), GameStatus::Preparing);
+        let (result, _) = run_set_start(game, (2099, 6, 15), 12, true, "2099-06-15 11:30");
+
+        assert!(matches!(result, Err(SetStartError::TooSoon)));
+    }
+
+    #[test]
+    fn set_start_rejects_after_start_or_aborted() {
+        // メインフェイズ
+        let mut game = sample_before_start_game(Uuid::now_v7(), GameStatus::InProgress);
+        let ready = game.phases.last().unwrap().clone();
+        game.phases.push(Phase::new_spring_main(ready.year, ready.index));
+        let (result, repository) = run_set_start(game, (2099, 6, 20), 21, false, "2099-06-15 12:00");
+        assert!(matches!(result, Err(SetStartError::Forbidden(_))));
+        assert!(repository.updated_first().is_none());
+
+        // 募集不成立で中止された卓（開戦前夜のフェイズのまま）
+        let game = sample_before_start_game(Uuid::now_v7(), GameStatus::Aborted);
+        let (result, _) = run_set_start(game, (2099, 6, 20), 21, false, "2099-06-15 12:00");
+        assert!(matches!(result, Err(SetStartError::Forbidden(_))));
+    }
+
+    #[test]
+    fn set_start_rejects_non_owner() {
+        let owner_uuid = Uuid::now_v7();
+        let other_uuid = Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![
+            owner_user_record(owner_uuid),
+            player_user_record(other_uuid, "token-other"),
+        ]);
+        let game = sample_before_start_game(owner_uuid, GameStatus::Preparing);
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new(vec![game]));
+
+        let result = service.set_start_at(
+            SetStartCommand {
+                access_token: "token-other".to_string(),
+                game_uuid,
+                start_date: chrono::NaiveDate::from_ymd_opt(2099, 6, 20).unwrap(),
+                first_period_hour: 21,
+                dry_run: false,
+            },
+            jst_to_utc("2099-06-15 12:00"),
+        );
+
+        assert!(matches!(result, Err(SetStartError::Forbidden(_))));
     }
 
     // ============================================================================

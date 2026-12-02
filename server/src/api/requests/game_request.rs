@@ -12,6 +12,7 @@ use super::SetDrawProposalRequestValidationError;
 use super::SetNextUpdateAtRequestValidationError;
 use super::SetProgressConsensusRequestValidationError;
 use super::SetProgressModeRequestValidationError;
+use super::SetStartRequestValidationError;
 use super::SetTerritoryRequestValidationError;
 use super::SetUnitRequestValidationError;
 
@@ -403,6 +404,60 @@ impl SetNextUpdateAtRequest {
         }
 
         Ok(())
+    }
+}
+
+///
+/// 開始日・更新時刻変更リクエストボディ構造体
+///
+#[derive(Debug, Deserialize)]
+pub(crate) struct SetStartRequestBody {
+    pub start_date: String,
+    pub first_period_hour: i64,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+///
+/// 開始日・更新時刻変更リクエストの構造体
+///
+#[derive(Debug, Clone)]
+pub(crate) struct SetStartRequest {
+    pub authorization: String,
+    pub game_uuid: Uuid,
+    pub start_date: String,
+    pub first_period_hour: i64,
+    pub dry_run: bool,
+}
+
+/// 開始日・更新時刻変更リクエストの構造体の実装
+impl SetStartRequest {
+    ///
+    /// リクエストを検証し、開始日（JST）と更新時刻（時）を返す
+    ///
+    pub(crate) fn validate(&self) -> Result<(chrono::NaiveDate, u8), SetStartRequestValidationError> {
+        let auth = self.authorization.trim();
+        if auth.is_empty() {
+            return Err(SetStartRequestValidationError::MissingAuthorization);
+        }
+
+        let token = match auth.get(..7) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("Bearer ") => auth.get(7..).unwrap_or("").trim(),
+            _ => return Err(SetStartRequestValidationError::InvalidAuthorizationScheme),
+        };
+        if token.is_empty() {
+            return Err(SetStartRequestValidationError::MissingAccessToken);
+        }
+
+        let start_date = chrono::NaiveDate::parse_from_str(self.start_date.trim(), "%Y-%m-%d")
+            .map_err(|_| SetStartRequestValidationError::InvalidStartDate)?;
+
+        let first_period_hour = u8::try_from(self.first_period_hour)
+            .ok()
+            .filter(|hour| *hour < 24)
+            .ok_or(SetStartRequestValidationError::InvalidFirstPeriodHour)?;
+
+        Ok((start_date, first_period_hour))
     }
 }
 
