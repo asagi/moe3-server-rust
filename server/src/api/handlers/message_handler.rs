@@ -2,6 +2,7 @@
 // imports
 // ============================================================================
 
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use axum::response::sse::Event;
 use axum::response::sse::KeepAlive;
 use axum::response::sse::Sse;
 use futures_util::stream;
+use serde::Deserialize;
 use serde::Serialize;
 use strum::IntoEnumIterator;
 use tokio::sync::broadcast;
@@ -48,6 +50,8 @@ use super::game_handler::log_viewer_of;
 use super::game_handler::optional_bearer_token;
 use super::game_handler::phase_kind_str;
 use super::game_handler::to_game_log_message_full;
+use crate::repositories::ReadStateKey;
+use crate::repositories::ReadStateRecord;
 
 // ============================================================================
 // definitions
@@ -108,6 +112,12 @@ struct PhaseEventData {
 struct BoardEventData {}
 
 ///
+/// SSE の read_state イベントのデータ構造体（中身は空）
+///
+#[derive(Debug, Clone, Serialize, PartialEq)]
+struct ReadStateEventData {}
+
+///
 /// SSE 配信で受信者に通知済みのシーズン・フェイズ種別の構造体
 ///
 #[derive(Debug, Clone, Copy)]
@@ -162,6 +172,8 @@ where
     user_repository: Arc<U>,
     message_repository: Arc<SqliteMessageRepository>,
     receiver: broadcast::Receiver<Uuid>,
+    /// 既読の位置の更新通知（受信者本人のものだけを read_state イベントとして送る）
+    read_state_receiver: broadcast::Receiver<ReadStateKey>,
     game_uuid: Uuid,
     viewer_user_uuid: Option<Uuid>,
     /// 管理者による全件閲覧（接続時に X-Admin-View: all を指定した管理者）かどうか
@@ -172,6 +184,82 @@ where
     board: Option<String>,
     pending: VecDeque<Event>,
     needs_fetch: bool,
+}
+
+///
+/// 既読の位置の更新リクエストボディの構造体
+///
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct PutReadStateRequestBody {
+    /// 発言の UUID（初めて開いた時点の記録では、卓に発言がない場合に `null`）
+    #[serde(default)]
+    pub message_uuid: Option<String>,
+}
+
+///
+/// 既読の位置のレスポンスの構造体
+///
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct ReadStateResponse {
+    /// 初めて卓を開いた時点の最新の発言の UUID（未記録は `null`、発言がない時点で記録した場合は `""`）
+    pub since: Option<String>,
+    /// チャンネル ID ごとの最後に読んだ発言の UUID
+    pub channels: BTreeMap<String, String>,
+}
+
+///
+/// 既読の位置の API のリクエストの構造体
+///
+#[derive(Debug, Clone)]
+pub(crate) struct ReadStateRequest {
+    pub authorization: Option<String>,
+    /// 管理者による成り代わり（X-Impersonate-User-Name）付きのリクエストかどうか
+    pub is_impersonating: bool,
+    pub game_uuid: Uuid,
+}
+
+///
+/// 既読の位置の更新対象の列挙体
+///
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ReadStateTarget {
+    /// 初めて卓を開いた時点
+    Since(Option<String>),
+    /// チャンネル（チャンネル ID と発言の UUID）
+    Channel(String, Option<String>),
+}
+
+///
+/// 既読の位置の API のエラーの列挙体
+///
+#[derive(Debug)]
+pub(crate) enum ReadStateHandlerError {
+    InvalidRequest(String),
+    Unauthorized,
+    NotFound,
+    Repository(RepositoryError),
+}
+
+/// 既読の位置の API のエラーの列挙体の実装
+impl ReadStateHandlerError {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::Repository(_) => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    fn to_api_error_response(&self) -> ApiErrorResponse {
+        let (code, message) = match self {
+            Self::InvalidRequest(message) => ("invalid_request", message.clone()),
+            Self::Unauthorized => ("unauthorized", "unauthorized".to_string()),
+            Self::NotFound => ("not_found", "game not found".to_string()),
+            Self::Repository(error) => ("repository_error", error.to_string()),
+        };
+        ApiErrorResponse { code, message }
+    }
 }
 
 // ============================================================================
@@ -470,6 +558,7 @@ where
 
     // 取りこぼしを防ぐため、起点を決める前に保存通知を購読しておく
     let receiver = state.message_repository.subscribe();
+    let read_state_receiver = state.message_repository.subscribe_read_state();
 
     let game_service = Arc::clone(&state.game_service);
     let message_repository = Arc::clone(&state.message_repository);
@@ -531,6 +620,7 @@ where
         user_repository: Arc::clone(&state.user_repository),
         message_repository: Arc::clone(&state.message_repository),
         receiver,
+        read_state_receiver,
         game_uuid,
         viewer_user_uuid,
         admin_view_all,
@@ -568,12 +658,30 @@ where
         }
 
         if !state.needs_fetch {
-            match state.receiver.recv().await {
-                Ok(game_uuid) if game_uuid == state.game_uuid => {}
-                Ok(_) => continue,
+            let notified = tokio::select! {
+                received = state.receiver.recv() => StreamNotification::Game(received),
+                received = state.read_state_receiver.recv() => StreamNotification::ReadState(received),
+            };
+            match notified {
+                StreamNotification::Game(Ok(game_uuid)) if game_uuid == state.game_uuid => {}
+                StreamNotification::Game(Ok(_)) => continue,
                 // 通知を取りこぼした可能性があるので差分を取得する
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return None,
+                StreamNotification::Game(Err(broadcast::error::RecvError::Lagged(_))) => {}
+                StreamNotification::ReadState(Ok(key)) => {
+                    if is_own_read_state(key, state.game_uuid, state.viewer_user_uuid) {
+                        push_read_state_event(&mut state.pending);
+                    }
+                    continue;
+                }
+                // 取りこぼした通知が本人のものだった可能性があるので送っておく（フロントは取得 API を呼び直すだけ）
+                StreamNotification::ReadState(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    if state.viewer_user_uuid.is_some() {
+                        push_read_state_event(&mut state.pending);
+                    }
+                    continue;
+                }
+                StreamNotification::Game(Err(broadcast::error::RecvError::Closed))
+                | StreamNotification::ReadState(Err(broadcast::error::RecvError::Closed)) => return None,
             }
         }
         state.needs_fetch = false;
@@ -661,6 +769,29 @@ where
                 Err(error) => eprintln!("failed to serialize message event: {}", error),
             }
         }
+    }
+}
+
+///
+/// SSE 配信で待ち受ける通知の列挙体
+///
+enum StreamNotification {
+    /// 卓の更新（メッセージの保存・フェイズ進行など）
+    Game(Result<Uuid, broadcast::error::RecvError>),
+    /// 既読の位置の更新
+    ReadState(Result<ReadStateKey, broadcast::error::RecvError>),
+}
+
+/// 既読の位置の更新通知が、この SSE の受信者本人のものかを返す
+fn is_own_read_state(key: ReadStateKey, game_uuid: Uuid, viewer_user_uuid: Option<Uuid>) -> bool {
+    key.game_uuid == game_uuid && Some(key.user_uuid) == viewer_user_uuid
+}
+
+/// read_state イベントを送信待ちに積む（中身は空。フロントは既読の位置の取得 API を呼び直す）
+fn push_read_state_event(pending: &mut VecDeque<Event>) {
+    match Event::default().event("read_state").json_data(ReadStateEventData {}) {
+        Ok(event) => pending.push_back(event),
+        Err(error) => eprintln!("failed to serialize read_state event: {}", error),
     }
 }
 
@@ -765,6 +896,245 @@ impl std::fmt::Display for StreamUpdateError {
             Self::Game(error) => write!(f, "{}", error),
             Self::Repository(error) => write!(f, "{}", error),
         }
+    }
+}
+
+///
+/// 既読の位置の取得リクエスト Axum ハンドラ関数
+///
+pub(crate) async fn get_games_read_state<U, G, D>(
+    State(state): State<AppState<U, G, D>>,
+    Path(game_uuid_str): Path<String>,
+    headers: HeaderMap,
+) -> Response
+where
+    U: UserRepository + Send + Sync + 'static,
+    G: GameRepository + Send + Sync + 'static,
+    D: DiscordIdentityProvider + Send + Sync + 'static,
+{
+    run_read_state_request(state, &game_uuid_str, &headers, None).await
+}
+
+///
+/// 初めて卓を開いた時点の既読の位置の記録リクエスト Axum ハンドラ関数
+///
+pub(crate) async fn put_games_read_state_since<U, G, D>(
+    State(state): State<AppState<U, G, D>>,
+    Path(game_uuid_str): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<PutReadStateRequestBody>,
+) -> Response
+where
+    U: UserRepository + Send + Sync + 'static,
+    G: GameRepository + Send + Sync + 'static,
+    D: DiscordIdentityProvider + Send + Sync + 'static,
+{
+    let target = ReadStateTarget::Since(body.message_uuid);
+    run_read_state_request(state, &game_uuid_str, &headers, Some(target)).await
+}
+
+///
+/// チャンネルの既読の位置の更新リクエスト Axum ハンドラ関数
+///
+pub(crate) async fn put_games_read_state_channel<U, G, D>(
+    State(state): State<AppState<U, G, D>>,
+    Path((game_uuid_str, channel_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(body): Json<PutReadStateRequestBody>,
+) -> Response
+where
+    U: UserRepository + Send + Sync + 'static,
+    G: GameRepository + Send + Sync + 'static,
+    D: DiscordIdentityProvider + Send + Sync + 'static,
+{
+    let target = ReadStateTarget::Channel(channel_id, body.message_uuid);
+    run_read_state_request(state, &game_uuid_str, &headers, Some(target)).await
+}
+
+/// 既読の位置の API の共通処理（`target` が `None` なら取得、`Some` なら更新）
+async fn run_read_state_request<U, G, D>(
+    state: AppState<U, G, D>,
+    game_uuid_str: &str,
+    headers: &HeaderMap,
+    target: Option<ReadStateTarget>,
+) -> Response
+where
+    U: UserRepository + Send + Sync + 'static,
+    G: GameRepository + Send + Sync + 'static,
+    D: DiscordIdentityProvider + Send + Sync + 'static,
+{
+    let Ok(game_uuid) = Uuid::parse_str(game_uuid_str) else {
+        return bad_request_response("game_uuid is invalid");
+    };
+    let request = ReadStateRequest {
+        authorization: headers
+            .get("authorization")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.to_string()),
+        is_impersonating: is_impersonating(headers),
+        game_uuid,
+    };
+
+    let result = tokio::task::spawn_blocking(move || match target {
+        None => handle_get_read_state(
+            &state.game_service,
+            state.user_repository.as_ref(),
+            state.message_repository.as_ref(),
+            request,
+        ),
+        Some(target) => handle_put_read_state(
+            &state.game_service,
+            state.user_repository.as_ref(),
+            state.message_repository.as_ref(),
+            request,
+            target,
+        ),
+    })
+    .await;
+
+    match result {
+        Ok(Ok(response)) => (StatusCode::OK, Json(response)).into_response(),
+        Ok(Err(error)) => (error.status(), Json(error.to_api_error_response())).into_response(),
+        Err(join_err) => {
+            eprintln!("read_state task failed: {}", join_err);
+            internal_error_response()
+        }
+    }
+}
+
+///
+/// 既読の位置の取得の純粋関数（テスト可能）
+///
+/// 成り代わり中は、成り代わり先のユーザーの既読の位置を返す。
+///
+pub(crate) fn handle_get_read_state<U, G>(
+    service: &GameService<U, G>,
+    user_repository: &U,
+    message_repository: &SqliteMessageRepository,
+    request: ReadStateRequest,
+) -> Result<ReadStateResponse, ReadStateHandlerError>
+where
+    U: UserRepository,
+    G: GameRepository,
+{
+    let user_uuid = authenticate_read_state_user(user_repository, &request)?;
+    ensure_game_exists(service, request.game_uuid)?;
+    find_read_state_response(message_repository, request.game_uuid, user_uuid)
+}
+
+///
+/// 既読の位置の更新の純粋関数（テスト可能）
+///
+/// - 初めて開いた時点（`since`）は、すでに記録がある場合は何もしない。
+/// - チャンネルは、今の値より新しい発言の UUID の場合だけ更新する。
+/// - 成り代わり中は何もせず成功する（管理者が見ただけで、そのユーザーの発言を既読にしないため）。
+///
+/// 更新後の既読の位置を返す。
+///
+pub(crate) fn handle_put_read_state<U, G>(
+    service: &GameService<U, G>,
+    user_repository: &U,
+    message_repository: &SqliteMessageRepository,
+    request: ReadStateRequest,
+    target: ReadStateTarget,
+) -> Result<ReadStateResponse, ReadStateHandlerError>
+where
+    U: UserRepository,
+    G: GameRepository,
+{
+    let user_uuid = authenticate_read_state_user(user_repository, &request)?;
+
+    // リクエストの形式チェック
+    enum Update {
+        Since(Option<Uuid>),
+        Channel(String, Uuid),
+    }
+    let update = match target {
+        ReadStateTarget::Since(message_uuid) => Update::Since(message_uuid.as_deref().map(parse_message_uuid).transpose()?),
+        ReadStateTarget::Channel(channel_id, message_uuid) => {
+            validate_channel_id(&channel_id)?;
+            let message_uuid = message_uuid
+                .as_deref()
+                .ok_or_else(|| ReadStateHandlerError::InvalidRequest("message_uuid is required".to_string()))?;
+            Update::Channel(channel_id, parse_message_uuid(message_uuid)?)
+        }
+    };
+
+    ensure_game_exists(service, request.game_uuid)?;
+
+    if !request.is_impersonating {
+        match update {
+            Update::Since(message_uuid) => message_repository
+                .record_read_state_since(request.game_uuid, user_uuid, message_uuid)
+                .map_err(ReadStateHandlerError::Repository)?,
+            Update::Channel(channel_id, message_uuid) => message_repository
+                .record_read_state_channel(request.game_uuid, user_uuid, &channel_id, message_uuid)
+                .map_err(ReadStateHandlerError::Repository)?,
+        };
+    }
+
+    find_read_state_response(message_repository, request.game_uuid, user_uuid)
+}
+
+/// 既読の位置の API を呼んだユーザー（成り代わり中は成り代わり先）の UUID を返す
+fn authenticate_read_state_user<U>(user_repository: &U, request: &ReadStateRequest) -> Result<Uuid, ReadStateHandlerError>
+where
+    U: UserRepository,
+{
+    let access_token = optional_bearer_token(request.authorization.as_deref());
+    if access_token.is_empty() {
+        return Err(ReadStateHandlerError::Unauthorized);
+    }
+    user_repository
+        .find_by_access_token(access_token)
+        .map_err(ReadStateHandlerError::Repository)?
+        .map(|user| user.uuid)
+        .ok_or(ReadStateHandlerError::Unauthorized)
+}
+
+/// 卓があることを確かめる（参加しているかどうかは問わない）
+fn ensure_game_exists<U, G>(service: &GameService<U, G>, game_uuid: Uuid) -> Result<(), ReadStateHandlerError>
+where
+    U: UserRepository,
+    G: GameRepository,
+{
+    service.get_game(game_uuid).map(|_| ()).map_err(|error| match error {
+        crate::GetGameError::NotFound => ReadStateHandlerError::NotFound,
+        crate::GetGameError::Repository(error) => ReadStateHandlerError::Repository(error),
+    })
+}
+
+/// 既読の位置を読み出してレスポンスにする
+fn find_read_state_response(
+    message_repository: &SqliteMessageRepository,
+    game_uuid: Uuid,
+    user_uuid: Uuid,
+) -> Result<ReadStateResponse, ReadStateHandlerError> {
+    let ReadStateRecord { since, channels } = message_repository
+        .find_read_state(game_uuid, user_uuid)
+        .map_err(ReadStateHandlerError::Repository)?;
+    Ok(ReadStateResponse { since, channels })
+}
+
+/// 発言の UUID の形を確かめる（その卓の発言かどうかまでは確かめない）
+fn parse_message_uuid(value: &str) -> Result<Uuid, ReadStateHandlerError> {
+    Uuid::parse_str(value.trim()).map_err(|_| ReadStateHandlerError::InvalidRequest("message_uuid is invalid".to_string()))
+}
+
+///
+/// チャンネル ID の形を確かめる
+///
+/// `"open"` か、国のコード（`a` `e` `f` `g` `i` `r` `t`）の 1〜7 文字であること。並び順やメンバーの妥当性までは確かめない。
+///
+fn validate_channel_id(channel_id: &str) -> Result<(), ReadStateHandlerError> {
+    let is_power_codes = (1..=Power::iter().count()).contains(&channel_id.chars().count())
+        && channel_id
+            .chars()
+            .all(|c| Power::iter().any(|power| power.symbol() == c.to_string()));
+    if channel_id == "open" || is_power_codes {
+        Ok(())
+    } else {
+        Err(ReadStateHandlerError::InvalidRequest("channel_id is invalid".to_string()))
     }
 }
 
@@ -1097,6 +1467,220 @@ mod tests {
     // ------------------------------------------------------------------------
     // handle_post_games_messages
     // ------------------------------------------------------------------------
+
+    // ------------------------------------------------------------------------
+    // read state
+    // ------------------------------------------------------------------------
+
+    fn read_state_request(fixture: &Fixture, token: Option<&str>, is_impersonating: bool) -> ReadStateRequest {
+        ReadStateRequest {
+            authorization: token.map(|token| format!("Bearer {}", token)),
+            is_impersonating,
+            game_uuid: fixture.game_uuid,
+        }
+    }
+
+    fn get_read_state(fixture: &Fixture, token: &str) -> ReadStateResponse {
+        handle_get_read_state(
+            &fixture.service,
+            &fixture.user_repository,
+            &fixture.message_repository,
+            read_state_request(fixture, Some(token), false),
+        )
+        .expect("get read state should succeed")
+    }
+
+    fn put_read_state(
+        fixture: &Fixture,
+        token: Option<&str>,
+        is_impersonating: bool,
+        target: ReadStateTarget,
+    ) -> Result<ReadStateResponse, ReadStateHandlerError> {
+        handle_put_read_state(
+            &fixture.service,
+            &fixture.user_repository,
+            &fixture.message_repository,
+            read_state_request(fixture, token, is_impersonating),
+            target,
+        )
+    }
+
+    fn since(message_uuid: Option<Uuid>) -> ReadStateTarget {
+        ReadStateTarget::Since(message_uuid.map(|uuid| uuid.to_string()))
+    }
+
+    fn channel(channel_id: &str, message_uuid: Uuid) -> ReadStateTarget {
+        ReadStateTarget::Channel(channel_id.to_string(), Some(message_uuid.to_string()))
+    }
+
+    #[test]
+    fn get_read_state_returns_empty_when_not_recorded() {
+        let fixture = fixture(GameStatus::InProgress);
+        let response = get_read_state(&fixture, "token-f");
+        assert_eq!(response.since, None);
+        assert!(response.channels.is_empty());
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            serde_json::json!({ "since": null, "channels": {} })
+        );
+    }
+
+    #[test]
+    fn read_state_requires_authentication() {
+        let fixture = fixture(GameStatus::InProgress);
+        let get = handle_get_read_state(
+            &fixture.service,
+            &fixture.user_repository,
+            &fixture.message_repository,
+            read_state_request(&fixture, None, false),
+        );
+        assert!(matches!(get, Err(ReadStateHandlerError::Unauthorized)));
+        let put = put_read_state(&fixture, Some("unknown-token"), false, since(None));
+        assert!(matches!(put, Err(ReadStateHandlerError::Unauthorized)));
+    }
+
+    #[test]
+    fn read_state_returns_not_found_for_missing_game() {
+        let fixture = fixture(GameStatus::InProgress);
+        let mut request = read_state_request(&fixture, Some("token-f"), false);
+        request.game_uuid = Uuid::now_v7();
+        let result = handle_put_read_state(
+            &fixture.service,
+            &fixture.user_repository,
+            &fixture.message_repository,
+            request,
+            since(None),
+        );
+        assert!(matches!(result, Err(ReadStateHandlerError::NotFound)));
+    }
+
+    #[test]
+    fn put_read_state_since_is_recorded_only_once() {
+        let fixture = fixture(GameStatus::InProgress);
+        let first = Uuid::now_v7();
+        let response = put_read_state(&fixture, Some("token-f"), false, since(Some(first))).unwrap();
+        assert_eq!(response.since, Some(first.to_string()));
+
+        let response = put_read_state(&fixture, Some("token-f"), false, since(Some(Uuid::now_v7()))).unwrap();
+        assert_eq!(response.since, Some(first.to_string()));
+        assert_eq!(get_read_state(&fixture, "token-f").since, Some(first.to_string()));
+    }
+
+    #[test]
+    fn put_read_state_since_accepts_null_as_empty_string() {
+        let fixture = fixture(GameStatus::InProgress);
+        let response = put_read_state(&fixture, Some("token-f"), false, since(None)).unwrap();
+        assert_eq!(response.since, Some(String::new()));
+    }
+
+    #[test]
+    fn put_read_state_channel_moves_only_forward() {
+        let fixture = fixture(GameStatus::InProgress);
+        let older = Uuid::now_v7();
+        let newer = Uuid::now_v7();
+
+        // since がなくてもチャンネルだけ記録できる
+        let response = put_read_state(&fixture, Some("token-f"), false, channel("open", newer)).unwrap();
+        assert_eq!(response.since, None);
+        assert_eq!(response.channels.get("open"), Some(&newer.to_string()));
+
+        let response = put_read_state(&fixture, Some("token-f"), false, channel("open", older)).unwrap();
+        assert_eq!(response.channels.get("open"), Some(&newer.to_string()));
+
+        let newest = Uuid::now_v7();
+        let response = put_read_state(&fixture, Some("token-f"), false, channel("open", newest)).unwrap();
+        assert_eq!(response.channels.get("open"), Some(&newest.to_string()));
+    }
+
+    #[test]
+    fn read_state_of_other_user_is_neither_visible_nor_changed() {
+        let fixture = fixture(GameStatus::InProgress);
+        let england_read = Uuid::now_v7();
+        put_read_state(&fixture, Some("token-e"), false, channel("open", england_read)).unwrap();
+        put_read_state(&fixture, Some("token-f"), false, since(Some(Uuid::now_v7()))).unwrap();
+        put_read_state(&fixture, Some("token-f"), false, channel("open", Uuid::now_v7())).unwrap();
+
+        let england = get_read_state(&fixture, "token-e");
+        assert_eq!(england.since, None);
+        assert_eq!(england.channels.get("open"), Some(&england_read.to_string()));
+    }
+
+    #[test]
+    fn put_read_state_while_impersonating_does_not_change_record() {
+        let fixture = fixture(GameStatus::InProgress);
+        let recorded = Uuid::now_v7();
+        put_read_state(&fixture, Some("token-f"), false, channel("open", recorded)).unwrap();
+
+        // 成り代わり中は、成り代わり先（フランス）のトークンで届く
+        let response = put_read_state(&fixture, Some("token-f"), true, channel("open", Uuid::now_v7())).unwrap();
+        assert_eq!(response.channels.get("open"), Some(&recorded.to_string()));
+        let response = put_read_state(&fixture, Some("token-f"), true, since(Some(Uuid::now_v7()))).unwrap();
+        assert_eq!(response.since, None);
+
+        let france = get_read_state(&fixture, "token-f");
+        assert_eq!(france.since, None);
+        assert_eq!(france.channels.get("open"), Some(&recorded.to_string()));
+    }
+
+    #[test]
+    fn read_state_is_available_for_non_player() {
+        let fixture = fixture(GameStatus::InProgress);
+        let message_uuid = Uuid::now_v7();
+        put_read_state(&fixture, Some("token-admin"), false, channel("efg", message_uuid)).unwrap();
+        assert_eq!(
+            get_read_state(&fixture, "token-admin").channels.get("efg"),
+            Some(&message_uuid.to_string())
+        );
+    }
+
+    #[test]
+    fn put_read_state_rejects_invalid_request() {
+        let fixture = fixture(GameStatus::InProgress);
+        for channel_id in ["", "x", "E", "aefgirtx", "opened", "e f"] {
+            let result = put_read_state(&fixture, Some("token-f"), false, channel(channel_id, Uuid::now_v7()));
+            assert!(
+                matches!(result, Err(ReadStateHandlerError::InvalidRequest(_))),
+                "channel_id {:?} should be rejected",
+                channel_id
+            );
+        }
+        for channel_id in ["open", "f", "efg", "aefgirt"] {
+            assert!(put_read_state(&fixture, Some("token-f"), false, channel(channel_id, Uuid::now_v7())).is_ok());
+        }
+
+        let invalid_uuid = ReadStateTarget::Channel("open".to_string(), Some("not-a-uuid".to_string()));
+        assert!(matches!(
+            put_read_state(&fixture, Some("token-f"), false, invalid_uuid),
+            Err(ReadStateHandlerError::InvalidRequest(_))
+        ));
+        let missing_uuid = ReadStateTarget::Channel("open".to_string(), None);
+        assert!(matches!(
+            put_read_state(&fixture, Some("token-f"), false, missing_uuid),
+            Err(ReadStateHandlerError::InvalidRequest(_))
+        ));
+        let invalid_since = ReadStateTarget::Since(Some("not-a-uuid".to_string()));
+        assert!(matches!(
+            put_read_state(&fixture, Some("token-f"), false, invalid_since),
+            Err(ReadStateHandlerError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn read_state_notification_is_sent_only_to_owner_stream() {
+        let fixture = fixture(GameStatus::InProgress);
+        let mut receiver = fixture.message_repository.subscribe_read_state();
+        put_read_state(&fixture, Some("token-f"), false, channel("open", Uuid::now_v7())).unwrap();
+
+        let key = receiver.try_recv().expect("read state notification");
+        assert!(is_own_read_state(key, fixture.game_uuid, Some(fixture.france_user_uuid)));
+        assert!(!is_own_read_state(key, fixture.game_uuid, Some(fixture.england_user_uuid)));
+        assert!(!is_own_read_state(key, fixture.game_uuid, None));
+        assert!(!is_own_read_state(key, Uuid::now_v7(), Some(fixture.france_user_uuid)));
+
+        // 成り代わり中の更新は通知しない
+        put_read_state(&fixture, Some("token-f"), true, channel("open", Uuid::now_v7())).unwrap();
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[test]
     fn post_public_in_progress_is_recorded_as_power() {
@@ -1867,6 +2451,7 @@ mod tests {
             user_repository: Arc::new(fixture.user_repository.clone()),
             message_repository: Arc::new(fixture.message_repository.clone()),
             receiver: fixture.message_repository.subscribe(),
+            read_state_receiver: fixture.message_repository.subscribe_read_state(),
             game_uuid: fixture.game_uuid,
             viewer_user_uuid: viewer,
             admin_view_all: false,
@@ -1906,6 +2491,25 @@ mod tests {
         assert!(event.contains("message"), "event: {}", event);
         assert_eq!(state.cursor, Some(posted.message_uuid));
         assert!(state.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stream_yields_read_state_event_only_for_owner() {
+        let fixture = fixture(GameStatus::InProgress);
+        let state = stream_state(&fixture, Some(fixture.france_user_uuid), None, false);
+
+        // 別のユーザーの更新は無視され、本人の更新で read_state イベントが届く
+        put_read_state(&fixture, Some("token-e"), false, channel("open", Uuid::now_v7())).unwrap();
+        put_read_state(&fixture, Some("token-f"), false, channel("open", Uuid::now_v7())).unwrap();
+
+        let (event, state) = tokio::time::timeout(Duration::from_secs(5), next_stream_event(state))
+            .await
+            .expect("should not time out")
+            .expect("stream should yield");
+        let event = format!("{:?}", event.expect("infallible"));
+        assert!(event.contains("read_state"), "event: {}", event);
+        assert!(state.pending.is_empty());
+        assert_eq!(state.cursor, None);
     }
 
     #[tokio::test]

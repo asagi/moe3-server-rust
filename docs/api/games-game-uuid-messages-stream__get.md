@@ -102,6 +102,19 @@ data: {}
 
 ```
 
+### `read_state`：既読の位置が変わった
+
+- `data`: 空のオブジェクト。フロントはこれを受けて [既読の位置の取得 API](./games-game-uuid-read-state__get.md) を読み直す。
+- 接続したユーザー本人の、この卓の既読の位置が [初めて開いた時点の記録 API](./games-game-uuid-read-state-since__put.md) か [チャンネルの既読の位置の更新 API](./games-game-uuid-read-state-channels-channel-id__put.md) で変わったときに送る（ほかの端末で読んだときに、開いたままの画面の未読の印を消すため）。
+- 値が変わらなかった更新（古い UUID が来た、`since` がすでにあった、視点変更中だった）では送らない。
+- ほかのユーザーの既読の位置の変化は送らない。未認証の接続には送らない。
+
+```
+event: read_state
+data: {}
+
+```
+
 ### 接続維持
 
 - 15 秒ごとにコメント行 `:ping` を送る（プロキシのタイムアウト対策）。

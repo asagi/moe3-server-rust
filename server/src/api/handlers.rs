@@ -47,7 +47,10 @@ pub(crate) use game_handler::put_admin_games_territories;
 pub(crate) use game_handler::put_admin_games_units;
 pub(crate) use game_handler::put_games_progress_consensus;
 pub(crate) use message_handler::get_games_messages_stream;
+pub(crate) use message_handler::get_games_read_state;
 pub(crate) use message_handler::post_games_messages;
+pub(crate) use message_handler::put_games_read_state_channel;
+pub(crate) use message_handler::put_games_read_state_since;
 pub(crate) use order_handler::get_games_orders;
 pub(crate) use order_handler::put_games_orders;
 

@@ -2,6 +2,8 @@
 // imports
 // ============================================================================
 
+use std::collections::BTreeMap;
+
 use chrono::Utc;
 use rusqlite::Connection;
 use rusqlite::TransactionBehavior;
@@ -127,6 +129,28 @@ pub(crate) struct NewChatMessage {
 pub(crate) struct SqliteMessageRepository {
     message_database_path: String,
     notifier: broadcast::Sender<Uuid>,
+    read_state_notifier: broadcast::Sender<ReadStateKey>,
+}
+
+///
+/// 既読の位置の持ち主（卓の UUID とユーザーの UUID）
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadStateKey {
+    pub game_uuid: Uuid,
+    pub user_uuid: Uuid,
+}
+
+///
+/// チャットの既読の位置の構造体
+///
+/// - `since`：初めて卓を開いた時点の最新の発言の UUID。未記録は `None`、発言がない時点で記録した場合は空文字
+/// - `channels`：チャンネル ID ごとの最後に読んだ発言の UUID
+///
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReadStateRecord {
+    pub since: Option<String>,
+    pub channels: BTreeMap<String, String>,
 }
 
 /// メッセージ保存通知チャネルの容量
@@ -142,10 +166,128 @@ impl SqliteMessageRepository {
     ///
     pub(crate) fn new(messages_database_path: &str) -> Self {
         let (notifier, _) = broadcast::channel(NOTIFIER_CAPACITY);
+        let (read_state_notifier, _) = broadcast::channel(NOTIFIER_CAPACITY);
         Self {
             message_database_path: messages_database_path.to_string(),
             notifier,
+            read_state_notifier,
         }
+    }
+
+    ///
+    /// 既読の位置の更新通知を購読する（SSE 配信用）
+    ///
+    pub(crate) fn subscribe_read_state(&self) -> broadcast::Receiver<ReadStateKey> {
+        self.read_state_notifier.subscribe()
+    }
+
+    ///
+    /// 指定したユーザーの、指定した卓での既読の位置を返す（未記録の場合は空の記録）
+    ///
+    pub(crate) fn find_read_state(&self, game_uuid: Uuid, user_uuid: Uuid) -> Result<ReadStateRecord, RepositoryError> {
+        let connection = self.open_connection()?;
+        self.init_schema(&connection)?;
+        let keys = params![game_uuid.to_string(), user_uuid.to_string()];
+
+        let since: Option<String> = connection
+            .query_row(
+                "SELECT message_uuid FROM read_state_since WHERE game_uuid = ?1 AND user_uuid = ?2",
+                keys,
+                |row| row.get(0),
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+            .map_err(|e| RepositoryError::Unavailable(format!("query read_state_since: {}", e)))?;
+
+        let mut statement = connection
+            .prepare("SELECT channel_id, message_uuid FROM read_state_channels WHERE game_uuid = ?1 AND user_uuid = ?2")
+            .map_err(|e| RepositoryError::Unavailable(format!("prepare read_state_channels: {}", e)))?;
+        let channels = statement
+            .query_map(keys, |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .and_then(|rows| rows.collect::<rusqlite::Result<BTreeMap<_, _>>>())
+            .map_err(|e| RepositoryError::Unavailable(format!("query read_state_channels: {}", e)))?;
+
+        Ok(ReadStateRecord { since, channels })
+    }
+
+    ///
+    /// 初めて卓を開いた時点の既読の位置を記録する
+    ///
+    /// すでに記録がある場合は何もしない。`message_uuid` が `None`（卓に発言がない）の場合は空文字で記録する。
+    /// 記録した場合に true を返す。
+    ///
+    pub(crate) fn record_read_state_since(
+        &self,
+        game_uuid: Uuid,
+        user_uuid: Uuid,
+        message_uuid: Option<Uuid>,
+    ) -> Result<bool, RepositoryError> {
+        let connection = self.open_connection()?;
+        self.init_schema(&connection)?;
+
+        let changed = connection
+            .execute(
+                "INSERT OR IGNORE INTO read_state_since (game_uuid, user_uuid, message_uuid) VALUES (?1, ?2, ?3)",
+                params![
+                    game_uuid.to_string(),
+                    user_uuid.to_string(),
+                    message_uuid.map(|uuid| uuid.to_string()).unwrap_or_default()
+                ],
+            )
+            .map_err(|e| RepositoryError::Unavailable(format!("insert read_state_since: {}", e)))?;
+
+        if changed > 0 {
+            self.notify_read_state(game_uuid, user_uuid);
+        }
+        Ok(changed > 0)
+    }
+
+    ///
+    /// チャンネルの既読の位置を記録する
+    ///
+    /// 今の値より新しい（UUID v7 の文字列として大きい）場合だけ更新し、既読の位置が戻らないようにする。
+    /// 記録した場合に true を返す。
+    ///
+    pub(crate) fn record_read_state_channel(
+        &self,
+        game_uuid: Uuid,
+        user_uuid: Uuid,
+        channel_id: &str,
+        message_uuid: Uuid,
+    ) -> Result<bool, RepositoryError> {
+        let connection = self.open_connection()?;
+        self.init_schema(&connection)?;
+
+        let changed = connection
+            .execute(
+                r#"
+                INSERT INTO read_state_channels (game_uuid, user_uuid, channel_id, message_uuid)
+                VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT (game_uuid, user_uuid, channel_id) DO UPDATE
+                    SET message_uuid = excluded.message_uuid
+                    WHERE excluded.message_uuid > read_state_channels.message_uuid
+                "#,
+                params![
+                    game_uuid.to_string(),
+                    user_uuid.to_string(),
+                    channel_id,
+                    message_uuid.to_string()
+                ],
+            )
+            .map_err(|e| RepositoryError::Unavailable(format!("upsert read_state_channels: {}", e)))?;
+
+        if changed > 0 {
+            self.notify_read_state(game_uuid, user_uuid);
+        }
+        Ok(changed > 0)
+    }
+
+    /// 既読の位置の更新を購読者に通知する（購読者がいない場合は何もしない）
+    fn notify_read_state(&self, game_uuid: Uuid, user_uuid: Uuid) {
+        let _ = self.read_state_notifier.send(ReadStateKey { game_uuid, user_uuid });
     }
 
     ///
@@ -714,6 +856,21 @@ impl SqliteMessageRepository {
 
             CREATE INDEX IF NOT EXISTS idx_messages_game_deleted_created_at
                 ON messages(game_uuid, is_deleted, created_at);
+
+            CREATE TABLE IF NOT EXISTS read_state_since (
+                game_uuid TEXT NOT NULL,
+                user_uuid TEXT NOT NULL,
+                message_uuid TEXT NOT NULL,
+                PRIMARY KEY (game_uuid, user_uuid)
+            );
+
+            CREATE TABLE IF NOT EXISTS read_state_channels (
+                game_uuid TEXT NOT NULL,
+                user_uuid TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                message_uuid TEXT NOT NULL,
+                PRIMARY KEY (game_uuid, user_uuid, channel_id)
+            );
         "#;
 
         connection
@@ -1100,6 +1257,126 @@ mod tests {
             avatar_hash: None,
             avatar_url: None,
         }
+    }
+
+    #[test]
+    fn find_read_state_returns_empty_record_when_not_recorded() {
+        let (repository, _) = new_test_repository();
+        let record = repository
+            .find_read_state(Uuid::now_v7(), Uuid::now_v7())
+            .expect("find should succeed");
+        assert_eq!(record, ReadStateRecord::default());
+    }
+
+    #[test]
+    fn record_read_state_since_is_recorded_only_once() {
+        let (repository, _) = new_test_repository();
+        let (game_uuid, user_uuid) = (Uuid::now_v7(), Uuid::now_v7());
+        let first = Uuid::now_v7();
+        let second = Uuid::now_v7();
+
+        assert!(repository.record_read_state_since(game_uuid, user_uuid, Some(first)).unwrap());
+        assert!(
+            !repository
+                .record_read_state_since(game_uuid, user_uuid, Some(second))
+                .unwrap()
+        );
+        assert!(!repository.record_read_state_since(game_uuid, user_uuid, None).unwrap());
+
+        let record = repository.find_read_state(game_uuid, user_uuid).unwrap();
+        assert_eq!(record.since, Some(first.to_string()));
+    }
+
+    #[test]
+    fn record_read_state_since_without_message_is_recorded_as_empty_string() {
+        let (repository, _) = new_test_repository();
+        let (game_uuid, user_uuid) = (Uuid::now_v7(), Uuid::now_v7());
+
+        assert!(repository.record_read_state_since(game_uuid, user_uuid, None).unwrap());
+        assert!(
+            !repository
+                .record_read_state_since(game_uuid, user_uuid, Some(Uuid::now_v7()))
+                .unwrap()
+        );
+
+        let record = repository.find_read_state(game_uuid, user_uuid).unwrap();
+        assert_eq!(record.since, Some(String::new()));
+    }
+
+    #[test]
+    fn record_read_state_channel_only_moves_forward() {
+        let (repository, _) = new_test_repository();
+        let (game_uuid, user_uuid) = (Uuid::now_v7(), Uuid::now_v7());
+        let older = Uuid::now_v7();
+        let newer = Uuid::now_v7();
+
+        assert!(
+            repository
+                .record_read_state_channel(game_uuid, user_uuid, "open", newer)
+                .unwrap()
+        );
+        assert!(
+            !repository
+                .record_read_state_channel(game_uuid, user_uuid, "open", older)
+                .unwrap()
+        );
+        assert!(
+            !repository
+                .record_read_state_channel(game_uuid, user_uuid, "open", newer)
+                .unwrap()
+        );
+        assert!(
+            repository
+                .record_read_state_channel(game_uuid, user_uuid, "efg", older)
+                .unwrap()
+        );
+
+        let record = repository.find_read_state(game_uuid, user_uuid).unwrap();
+        // since がなくてもチャンネルだけ記録される
+        assert_eq!(record.since, None);
+        assert_eq!(
+            record.channels,
+            BTreeMap::from([
+                ("open".to_string(), newer.to_string()),
+                ("efg".to_string(), older.to_string())
+            ])
+        );
+    }
+
+    #[test]
+    fn read_state_is_separated_by_user_and_game() {
+        let (repository, _) = new_test_repository();
+        let (game_uuid, user_uuid) = (Uuid::now_v7(), Uuid::now_v7());
+        let message_uuid = Uuid::now_v7();
+        repository
+            .record_read_state_since(game_uuid, user_uuid, Some(message_uuid))
+            .unwrap();
+        repository
+            .record_read_state_channel(game_uuid, user_uuid, "open", message_uuid)
+            .unwrap();
+
+        let other_user = repository.find_read_state(game_uuid, Uuid::now_v7()).unwrap();
+        let other_game = repository.find_read_state(Uuid::now_v7(), user_uuid).unwrap();
+        assert_eq!(other_user, ReadStateRecord::default());
+        assert_eq!(other_game, ReadStateRecord::default());
+    }
+
+    #[test]
+    fn read_state_update_notifies_only_when_changed() {
+        let (repository, _) = new_test_repository();
+        let (game_uuid, user_uuid) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut receiver = repository.subscribe_read_state();
+        let message_uuid = Uuid::now_v7();
+
+        repository
+            .record_read_state_channel(game_uuid, user_uuid, "open", message_uuid)
+            .unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), ReadStateKey { game_uuid, user_uuid });
+
+        repository
+            .record_read_state_channel(game_uuid, user_uuid, "open", message_uuid)
+            .unwrap();
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

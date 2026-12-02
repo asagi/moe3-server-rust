@@ -21,6 +21,9 @@
 | `POST`   | [`/games/:game_uuid/messages` 🔗](./games-game-uuid-messages__post.md)              | 発言の投稿                    |
 | `GET`    | [`/games/:game_uuid/messages/stream` 🔗](./games-game-uuid-messages-stream__get.md) | 発言のリアルタイム配信（SSE） |
 | `POST`   | [`/games/:game_uuid/players` 🔗](./games-players__post.md)                          | ゲームへの参加                |
+| `GET`    | [`/games/:game_uuid/read-state` 🔗](./games-game-uuid-read-state__get.md)           | チャットの既読の位置の取得    |
+| `PUT`    | [`/games/:game_uuid/read-state/since` 🔗](./games-game-uuid-read-state-since__put.md) | 初めて卓を開いた時点の既読の位置の記録 |
+| `PUT`    | [`/games/:game_uuid/read-state/channels/:channel_id` 🔗](./games-game-uuid-read-state-channels-channel-id__put.md) | チャンネルの既読の位置の更新 |
 
 ## ゲーム進行・命令
 
