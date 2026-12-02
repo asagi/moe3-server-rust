@@ -425,10 +425,7 @@ impl PhaseCloseLogic for SpringMainPhase {
 
     /// 撤退指示が必要なユニットが存在しない場合に true を返す
     fn should_skip_next_phase(&self, next_phase: &Phase, context: &PhaseContext) -> bool {
-        !next_phase
-            .units
-            .iter()
-            .any(|u| u.dislodged && context.active_powers().contains(&u.power))
+        !has_retreatable_units(next_phase, context)
     }
 }
 
@@ -463,10 +460,7 @@ impl PhaseCloseLogic for FallMainPhase {
 
     /// 撤退指示が必要なユニットが存在しない場合に true を返す
     fn should_skip_next_phase(&self, next_phase: &Phase, context: &PhaseContext) -> bool {
-        !next_phase
-            .units
-            .iter()
-            .any(|u| u.dislodged && context.active_powers().contains(&u.power))
+        !has_retreatable_units(next_phase, context)
     }
 }
 
@@ -552,6 +546,16 @@ impl PhaseCloseLogic for DebriefPhase {
     fn create_next_phase(&self, _current_phase: &Phase) -> Option<Phase> {
         None
     }
+}
+
+/// 活動中の国に、撤退先の候補がある撃退されたユニットがいる場合に true を返す
+///
+/// 撤退先のないユニットは解体するしかないため、撤退フェイズで指示を出す必要がない。
+fn has_retreatable_units(retreat_phase: &Phase, context: &PhaseContext) -> bool {
+    retreat_phase
+        .units
+        .iter()
+        .any(|u| context.active_powers().contains(&u.power) && retreat_phase.can_retreat(u))
 }
 
 /// メインフェイズの命令解決処理を実行する
@@ -883,6 +887,130 @@ mod tests {
         assert_eq!(tail_phase.year, 1901);
         assert_eq!(tail_phase.index, 2);
         assert!(matches!(tail_phase.kind, PhaseKind::SpringRetreat(_)));
+    }
+
+    /// パリの陸軍がガスコーニュから撃退され、ほかの隣接地域がすべて埋まっている盤面を返す
+    fn surrounded_par_units() -> Vec<Unit> {
+        let mut dislodged = a("f", "par");
+        dislodged.set_dislodged_from(Some(p("gas")));
+        vec![dislodged, a("g", "par"), a("g", "bre"), a("g", "pic"), a("g", "bur")]
+    }
+
+    #[test]
+    fn close_on_spring_main_skips_retreat_when_dislodged_unit_has_no_retreat_dests() {
+        let mut current_phase = Phase::new_spring_main(1900, 0);
+        current_phase.units = surrounded_par_units();
+        current_phase.territories = vec![t("f", "par"), t("g", "ber")];
+
+        let mut context = PhaseContext::new();
+        current_phase.close(&mut context);
+
+        let phases = context.phases();
+        assert!(matches!(phases[1].kind, PhaseKind::SpringRetreat(_)));
+        let tail_phase = phases.back().unwrap();
+        assert!(matches!(tail_phase.kind, PhaseKind::FallMain(_)));
+        assert_eq!(tail_phase.index, 3);
+        // 撃退されたユニットは解体される
+        assert!(!tail_phase.units.iter().any(|u| u.power == Power::France));
+        assert_eq!(tail_phase.units.len(), 4);
+    }
+
+    #[test]
+    fn close_on_spring_main_skips_retreat_when_only_dest_is_standoff() {
+        let mut current_phase = Phase::new_spring_main(1900, 0);
+        let mut dislodged = a("f", "par");
+        dislodged.set_dislodged_from(Some(p("gas")));
+        current_phase.units = vec![dislodged, a("g", "par"), a("g", "bre"), a("g", "pic")];
+        current_phase.territories = vec![t("f", "par"), t("g", "ber")];
+        current_phase.standoff_codes = vec!["bur".to_string()];
+
+        let mut context = PhaseContext::new();
+        current_phase.close(&mut context);
+
+        let tail_phase = context.pop_phase().unwrap();
+        assert!(matches!(tail_phase.kind, PhaseKind::FallMain(_)));
+        assert!(!tail_phase.units.iter().any(|u| u.power == Power::France));
+    }
+
+    #[test]
+    fn close_on_spring_main_keeps_retreat_when_any_dislodged_unit_has_retreat_dests() {
+        let mut current_phase = Phase::new_spring_main(1900, 0);
+        let mut units = surrounded_par_units();
+        // ブルゴーニュを空けると、パリの陸軍は撤退できる
+        units.retain(|u| u.location.code() != "bur");
+        current_phase.units = units;
+        current_phase.territories = vec![t("f", "par"), t("g", "ber")];
+
+        let mut context = PhaseContext::new();
+        current_phase.close(&mut context);
+
+        let tail_phase = context.pop_phase().unwrap();
+        assert!(matches!(tail_phase.kind, PhaseKind::SpringRetreat(_)));
+    }
+
+    #[test]
+    fn close_on_spring_main_keeps_retreat_when_unit_dislodged_via_convoy_can_retreat_to_attacker_origin() {
+        // ベルギーの陸軍が、ホラントから海路で攻められて撃退された（攻撃元のホラントにも撤退できる）
+        let mut current_phase = Phase::new_spring_main(1900, 0);
+        let mut dislodged = a("f", "bel");
+        dislodged.set_dislodged_via_convoy();
+        current_phase.units = vec![dislodged, a("e", "bel"), a("g", "bur"), a("g", "pic"), a("g", "ruh")];
+        current_phase.territories = vec![t("f", "par"), t("e", "lon"), t("g", "ber")];
+
+        let mut context = PhaseContext::new();
+        current_phase.close(&mut context);
+
+        let tail_phase = context.pop_phase().unwrap();
+        assert!(matches!(tail_phase.kind, PhaseKind::SpringRetreat(_)));
+    }
+
+    #[test]
+    fn close_on_spring_main_skips_retreat_when_unit_dislodged_by_land_cannot_retreat_to_attacker_origin() {
+        // 上と同じ盤面で、ホラントから陸路で攻められた場合は撤退先がない
+        let mut current_phase = Phase::new_spring_main(1900, 0);
+        let mut dislodged = a("f", "bel");
+        dislodged.set_dislodged_from(Some(p("hol")));
+        current_phase.units = vec![dislodged, a("e", "bel"), a("g", "bur"), a("g", "pic"), a("g", "ruh")];
+        current_phase.territories = vec![t("f", "par"), t("e", "lon"), t("g", "ber")];
+
+        let mut context = PhaseContext::new();
+        current_phase.close(&mut context);
+
+        let tail_phase = context.pop_phase().unwrap();
+        assert!(matches!(tail_phase.kind, PhaseKind::FallMain(_)));
+        assert!(!tail_phase.units.iter().any(|u| u.power == Power::France));
+    }
+
+    #[test]
+    fn close_on_fall_main_skips_retreat_when_dislodged_unit_has_no_retreat_dests() {
+        let mut current_phase = Phase::new_fall_main(1901, 3);
+        current_phase.units = surrounded_par_units();
+        current_phase.territories = vec![t("f", "par"), t("g", "ber")];
+
+        let mut context = PhaseContext::new();
+        current_phase.close(&mut context);
+
+        let phases = context.phases();
+        assert!(matches!(phases[1].kind, PhaseKind::FallRetreat(_)));
+        // 解体後のユニットで調整フェイズが作られる（フランス：補給都市 1・ユニット 0）
+        let tail_phase = phases.back().unwrap();
+        assert!(matches!(tail_phase.kind, PhaseKind::Adjustment(_)));
+        assert!(!tail_phase.units.iter().any(|u| u.power == Power::France));
+    }
+
+    #[test]
+    fn close_on_fall_main_keeps_retreat_when_any_dislodged_unit_has_retreat_dests() {
+        let mut current_phase = Phase::new_fall_main(1901, 3);
+        let mut units = surrounded_par_units();
+        units.retain(|u| u.location.code() != "bur");
+        current_phase.units = units;
+        current_phase.territories = vec![t("f", "par"), t("g", "ber")];
+
+        let mut context = PhaseContext::new();
+        current_phase.close(&mut context);
+
+        let tail_phase = context.pop_phase().unwrap();
+        assert!(matches!(tail_phase.kind, PhaseKind::FallRetreat(_)));
     }
 
     #[test]

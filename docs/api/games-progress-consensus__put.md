@@ -134,7 +134,7 @@
 | フェーズ                                   | 対象勢力                               |
 | ------------------------------------------ | -------------------------------------- |
 | Main（`SpringMain` / `FallMain`）          | 現在の領有勢力                         |
-| Retreat（`SpringRetreat` / `FallRetreat`） | 撃退ユニットを持つ勢力                 |
+| Retreat（`SpringRetreat` / `FallRetreat`） | 撤退先の候補がある撃退ユニットを持つ勢力 |
 | Adjustment                                 | 補給都市数とユニット数が一致しない勢力 |
 | Ready / Debrief                            | 対象なし                               |
 
