@@ -650,6 +650,7 @@ impl SetNextUpdateAtHandlerError {
             Self::Service(SetNextUpdateAtError::NotFound) => "not_found",
             Self::Service(SetNextUpdateAtError::Forbidden(_)) => "forbidden",
             Self::Service(SetNextUpdateAtError::InvalidRequest(_)) => "invalid_request",
+            Self::Service(SetNextUpdateAtError::TooSoon) => "next_update_too_soon",
             Self::Service(SetNextUpdateAtError::PhaseConflict) => "phase_conflict",
             Self::Service(SetNextUpdateAtError::Repository(_)) => "repository_error",
         }
@@ -675,7 +676,7 @@ impl SetNextUpdateAtHandlerError {
             }
             Self::InvalidRequest(SetNextUpdateAtRequestValidationError::InvalidGameUuid) => "game_uuid is invalid".to_string(),
             Self::InvalidRequest(SetNextUpdateAtRequestValidationError::InvalidSeason) => {
-                "season must be 'ready' or in the format like '1901s' or '1901f'".to_string()
+                "season must be 'ready', 'debrief' or in the format like '1901s' or '1901f'".to_string()
             }
             Self::Service(SetNextUpdateAtError::Forbidden(message))
             | Self::Service(SetNextUpdateAtError::InvalidRequest(message)) => message.clone(),

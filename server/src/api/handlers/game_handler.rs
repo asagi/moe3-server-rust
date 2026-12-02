@@ -1173,6 +1173,7 @@ where
         game_uuid,
         next_update_at: body.next_update_at,
         season: body.season,
+        dry_run: body.dry_run,
     };
 
     let state_clone = state.clone();
@@ -1193,6 +1194,7 @@ where
                     SetNextUpdateAtHandlerError::Service(SetNextUpdateAtError::NotFound) => StatusCode::NOT_FOUND,
                     SetNextUpdateAtHandlerError::Service(SetNextUpdateAtError::Forbidden(_)) => StatusCode::FORBIDDEN,
                     SetNextUpdateAtHandlerError::Service(SetNextUpdateAtError::InvalidRequest(_)) => StatusCode::BAD_REQUEST,
+                    SetNextUpdateAtHandlerError::Service(SetNextUpdateAtError::TooSoon) => StatusCode::BAD_REQUEST,
                     SetNextUpdateAtHandlerError::Service(SetNextUpdateAtError::PhaseConflict) => StatusCode::CONFLICT,
                     _ => StatusCode::INTERNAL_SERVER_ERROR,
                 };
@@ -1229,6 +1231,7 @@ where
             game_uuid: request.game_uuid,
             next_update_at: request.next_update_at,
             season: request.season,
+            dry_run: request.dry_run,
         })
         .map_err(SetNextUpdateAtHandlerError::Service)?;
 
@@ -1247,6 +1250,7 @@ where
     Ok(SetNextUpdateAtResponse {
         game_uuid: result.game.uuid,
         next_update_at: result.next_update_at_jst,
+        following_update_at: result.following_update_at_jst,
     })
 }
 
@@ -3407,6 +3411,7 @@ mod tests {
                 game_uuid: uuid::Uuid::now_v7(),
                 next_update_at: "2099-01-01 12:00".to_string(),
                 season: "ready".to_string(),
+                dry_run: false,
             },
         )
         .expect_err("should fail without authorization");
@@ -3458,6 +3463,7 @@ mod tests {
                 game_uuid,
                 next_update_at: "2099-01-01 12:00".to_string(),
                 season: "ready".to_string(),
+                dry_run: false,
             },
         )
         .expect_err("should fail for non-owner");
@@ -3497,6 +3503,7 @@ mod tests {
                 game_uuid,
                 next_update_at: "2099-01-01 12:00".to_string(),
                 season: "1901s".to_string(),
+                dry_run: false,
             },
         )
         .expect_err("should fail during retreat phase");
@@ -3545,11 +3552,12 @@ mod tests {
                 game_uuid,
                 next_update_at: past_str,
                 season: "1901s".to_string(),
+                dry_run: false,
             },
         )
         .expect_err("should fail for past time");
 
-        assert_eq!(error.code(), "invalid_request");
+        assert_eq!(error.code(), "next_update_too_soon");
     }
 
     #[test]
@@ -3581,12 +3589,107 @@ mod tests {
                 game_uuid,
                 next_update_at: "2099-06-15 14:00".to_string(),
                 season: "1901s".to_string(),
+                dry_run: false,
             },
         )
         .expect("should succeed");
 
         assert_eq!(response.game_uuid, game_uuid);
         assert_eq!(response.next_update_at, "2099-06-15 14:00");
+        // 短期の卓なので、次のメインフェイズの期限は 30 分後
+        assert_eq!(response.following_update_at.as_deref(), Some("2099-06-15 14:30"));
+        assert!(
+            message_repository.find_latest_message_uuid(game_uuid).unwrap().is_some(),
+            "system message should be appended"
+        );
+    }
+
+    #[test]
+    fn handle_set_next_update_at_dry_run_does_not_save_nor_append_message() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![UserRecord {
+            id: 1,
+            uuid: owner_uuid,
+            discord_user_id: "discord-owner".to_string(),
+            username: "owner".to_string(),
+            global_name: None,
+            avatar_hash: None,
+            avatar_url: None,
+            access_token: "token-owner".to_string(),
+            last_access_at: Utc::now(),
+            is_admin: false,
+        }]);
+        let game = sample_in_progress_game_with_next_update(owner_uuid);
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let repo_clone = game_repository.clone();
+        let service = GameService::new(user_repository, game_repository);
+        let message_repository = new_test_message_repository();
+
+        let response = handle_set_next_update_at(
+            &service,
+            &message_repository,
+            SetNextUpdateAtRequest {
+                authorization: "Bearer token-owner".to_string(),
+                game_uuid,
+                next_update_at: "2099-06-15 14:00".to_string(),
+                season: "1901s".to_string(),
+                dry_run: true,
+            },
+        )
+        .expect("dry run should succeed");
+
+        assert_eq!(response.next_update_at, "2099-06-15 14:00");
+        assert_eq!(response.following_update_at.as_deref(), Some("2099-06-15 14:30"));
+        assert!(repo_clone.last_updated().is_none(), "dry run must not save");
+        assert!(
+            message_repository.find_latest_message_uuid(game_uuid).unwrap().is_none(),
+            "dry run must not append system message"
+        );
+    }
+
+    #[test]
+    fn handle_set_next_update_at_accepts_debrief_season() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![UserRecord {
+            id: 1,
+            uuid: owner_uuid,
+            discord_user_id: "discord-owner".to_string(),
+            username: "owner".to_string(),
+            global_name: None,
+            avatar_hash: None,
+            avatar_url: None,
+            access_token: "token-owner".to_string(),
+            last_access_at: Utc::now(),
+            is_admin: false,
+        }]);
+        let mut game = sample_in_progress_game_with_next_update(owner_uuid);
+        game.phases.push(Phase::new_debrief(1901, 1));
+        game.status = crate::GameStatus::Draw;
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let service = GameService::new(user_repository, game_repository);
+        let message_repository = new_test_message_repository();
+
+        let response = handle_set_next_update_at(
+            &service,
+            &message_repository,
+            SetNextUpdateAtRequest {
+                authorization: "Bearer token-owner".to_string(),
+                game_uuid,
+                next_update_at: "2099-06-15 14:00".to_string(),
+                season: "debrief".to_string(),
+                dry_run: false,
+            },
+        )
+        .expect("should succeed during debrief");
+
+        assert_eq!(response.next_update_at, "2099-06-15 14:00");
+        assert_eq!(response.following_update_at, None);
+        assert!(
+            message_repository.find_latest_message_uuid(game_uuid).unwrap().is_some(),
+            "system message should be appended during debrief"
+        );
     }
 
     #[test]
@@ -3631,6 +3734,7 @@ mod tests {
                 game_uuid,
                 next_update_at: same_time_jst.to_string(),
                 season: "1901s".to_string(),
+                dry_run: false,
             },
         )
         .expect("no-op should succeed");
