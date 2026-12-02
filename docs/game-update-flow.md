@@ -133,17 +133,17 @@ game_repository.update(game)
 3. **命令解決** — フェイズ種別に応じたアジュディケーター（MainAdjudicator / RetreatAdjudicator / AdjustmentAdjudicator）を呼び出す
 4. **占領処理** — ユニットの位置から領土を更新
 5. **制覇判定** — 補給都市 18 以上の国があれば Solo 終了シーケンス（Retreat → Adjustment → Debrief を生成）
-6. **次フェイズ生成** — フェイズ種別ごとに次フェイズを決定し、スキップ可能なフェイズ（撤退ユニット不在の退却フェイズなど）は再帰的に `close` する
+6. **次フェイズ生成** — フェイズ種別ごとに次フェイズを決定し、スキップ可能なフェイズ（撤退先の候補があるユニットがいない退却フェイズなど。撤退先のないユニットは初期命令の解体で解決される）は再帰的に `close` する
 
 ### フェイズ遷移
 
 ```
 Ready
   └─→ SpringMain（1901年）
-        ├─→ SpringRetreat（撤退ユニットがいる場合）
+        ├─→ SpringRetreat（撤退先の候補があるユニットがいる場合）
         │       └─→ FallMain
         └─→ FallMain（スキップ）
-                ├─→ FallRetreat（撤退ユニットがいる場合）
+                ├─→ FallRetreat（撤退先の候補があるユニットがいる場合）
                 │       └─→ Adjustment（ユニット過不足がある国がいる場合）
                 │               └─→ SpringMain（次年）
                 └─→ Adjustment / SpringMain（スキップ組み合わせ）

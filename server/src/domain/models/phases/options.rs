@@ -170,7 +170,7 @@ impl Phase {
     /// このフェイズで操作が必要な国を返す
     ///
     /// - メイン：補給都市かユニットが残っている国（補給都市でない陸地の占領だけが残っている国は対象外）
-    /// - 撤退：撃退されたユニットがある国
+    /// - 撤退：撤退先の候補がある撃退されたユニットを持つ国（撤退先のないユニットは解体するしかないため対象外）
     /// - 調整：補給都市数とユニット数が異なる国
     /// - 開戦前夜・感想戦：なし
     ///
@@ -180,7 +180,7 @@ impl Phase {
                 .filter(|power| self.count_supply_centers(power) > 0 || self.count_units(power) > 0)
                 .collect(),
             PhaseKind::SpringRetreat(_) | PhaseKind::FallRetreat(_) => {
-                self.units.iter().filter(|u| u.dislodged).map(|u| u.power).collect()
+                self.units.iter().filter(|u| self.can_retreat(u)).map(|u| u.power).collect()
             }
             PhaseKind::Adjustment(_) => Power::iter()
                 .filter(|power| self.count_supply_centers(power) != self.count_units(power))
@@ -309,6 +309,13 @@ impl Phase {
             .filter(|dest| !self.standoff_codes.iter().any(|code| code.get(..3) == Some(dest.code())))
             .filter(|dest| !self.units.iter().any(|u| u.location.code() == dest.code()))
             .collect()
+    }
+
+    ///
+    /// 撃退されたユニットで、撤退先の候補が 1 つでもあるかを返す
+    ///
+    pub(crate) fn can_retreat(&self, unit: &Unit) -> bool {
+        unit.dislodged && !self.retreat_dests(unit).is_empty()
     }
 
     ///
@@ -871,6 +878,29 @@ mod tests {
         dislodged.set_dislodged_via_convoy();
         phase.units = vec![dislodged, a("e", "bre")];
         assert_eq!(phase.powers_requiring_action(), HashSet::from([Power::France]));
+    }
+
+    #[test]
+    fn powers_requiring_action_in_retreat_excludes_units_without_retreat_dests() {
+        let mut phase = Phase::new_spring_retreat(1901, 2);
+        // フランス：パリの陸軍は周りがすべて埋まっていて撤退先がない
+        let mut french = a("f", "par");
+        french.set_dislodged_from(Some(p("gas")));
+        // オーストリア：ウィーンの陸軍はボヘミア以外へ撤退できる
+        let mut austrian = a("a", "vie");
+        austrian.set_dislodged_from(Some(p("boh")));
+        phase.units = vec![
+            french,
+            a("g", "par"),
+            a("g", "bre"),
+            a("g", "pic"),
+            a("g", "bur"),
+            austrian,
+            a("r", "vie"),
+        ];
+        assert_eq!(phase.powers_requiring_action(), HashSet::from([Power::Austria]));
+        assert!(!phase.can_retreat(&phase.units[0]));
+        assert!(phase.can_retreat(&phase.units[5]));
     }
 
     #[test]
