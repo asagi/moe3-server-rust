@@ -282,6 +282,42 @@ impl Phase {
     pub(crate) fn count_units(&self, power: &Power) -> usize {
         self.units.iter().filter(|u| &u.power == power).count()
     }
+
+    ///
+    /// 指定した国が滅亡しているか（ユニットも補給都市も持たない）を返す
+    ///
+    /// フェイズの種類は考慮しない（開戦前夜・感想戦の扱いは呼び出し側で決める）。
+    ///
+    pub(crate) fn is_eliminated(&self, power: &Power) -> bool {
+        self.count_units(power) == 0 && self.count_supply_centers(power) == 0
+    }
+
+    ///
+    /// 指定した国が滅亡していれば、その国の占領情報をすべて削除する
+    ///
+    /// 削除した占領情報を返す（滅亡していなければ空）。
+    ///
+    pub(crate) fn release_territories_if_eliminated(&mut self, power: &Power) -> Vec<Territory> {
+        if !self.is_eliminated(power) {
+            return Vec::new();
+        }
+        let (released, kept): (Vec<Territory>, Vec<Territory>) = std::mem::take(&mut self.territories)
+            .into_iter()
+            .partition(|t| &t.power == power);
+        self.territories = kept;
+        released
+    }
+
+    ///
+    /// 滅亡したすべての国の占領情報を削除する
+    ///
+    /// 削除した占領情報を返す。
+    ///
+    pub(crate) fn release_territories_of_eliminated_powers(&mut self) -> Vec<Territory> {
+        Power::iter()
+            .flat_map(|power| self.release_territories_if_eliminated(&power))
+            .collect()
+    }
 }
 
 ///
@@ -308,6 +344,9 @@ trait PhaseCloseLogic {
 
         // 占領処理
         self.occupy(current_phase);
+
+        // 滅亡国の占領解除
+        self.release_eliminated_territories(current_phase);
 
         // 制覇判定
         if self.check_solo_condition(current_phase) {
@@ -367,6 +406,13 @@ trait PhaseCloseLogic {
         // 秋の撤退フェイズ以外では何もしない
     }
 
+    /// 滅亡した国（ユニットも補給都市も持たない国）の占領情報を削除する
+    ///
+    /// 補給都市でない陸地の占領だけが残らないようにする。
+    fn release_eliminated_territories(&self, current_phase: &mut Phase) {
+        current_phase.release_territories_of_eliminated_powers();
+    }
+
     /// 制覇判定処理を実行する
     fn check_solo_condition(&self, _current_phase: &Phase) -> bool {
         // 秋の撤退フェイズ以外では常に false
@@ -401,6 +447,9 @@ trait PhaseCloseLogic {
 
 /// 準備フェイズの終了ロジックの差分実装
 impl PhaseCloseLogic for ReadyPhase {
+    /// 開戦前夜ではどの国も滅亡していない扱いのため、占領情報を削除しない
+    fn release_eliminated_territories(&self, _current_phase: &mut Phase) {}
+
     /// 次フェイズを生成する
     fn create_next_phase(&self, current_phase: &Phase) -> Option<Phase> {
         let mut phase = Phase::new_spring_main(current_phase.year, current_phase.index);
@@ -542,6 +591,9 @@ impl PhaseCloseLogic for AdjustmentPhase {
 
 /// 感想戦フェイズの終了ロジックの差分実装
 impl PhaseCloseLogic for DebriefPhase {
+    /// 感想戦ではどの国も滅亡していない扱いのため、占領情報を削除しない
+    fn release_eliminated_territories(&self, _current_phase: &mut Phase) {}
+
     /// 次フェイズを生成する
     fn create_next_phase(&self, _current_phase: &Phase) -> Option<Phase> {
         None
@@ -1224,6 +1276,94 @@ mod tests {
         ];
 
         assert_eq!(phase.count_supply_centers(&Power::France), 1);
+    }
+
+    /// ユニットか補給都市が残っている国の占領情報は削除しない
+    #[test]
+    fn release_territories_if_eliminated_keeps_surviving_powers() {
+        let mut phase = Phase::new_spring_main(1902, 7);
+        // フランス：ユニットのみ（補給都市なし）、ドイツ：補給都市のみ（ユニットなし）
+        phase.units = vec![a("f", "gas")];
+        phase.territories = vec![t("f", "pic"), t("g", "mun"), t("g", "ruh")];
+
+        assert!(phase.release_territories_if_eliminated(&Power::France).is_empty());
+        assert!(phase.release_territories_if_eliminated(&Power::Germany).is_empty());
+        assert_eq!(phase.territories, vec![t("f", "pic"), t("g", "mun"), t("g", "ruh")]);
+    }
+
+    /// ユニットも補給都市も持たない国の占領情報（補給都市でない陸地）をすべて削除する
+    #[test]
+    fn release_territories_of_eliminated_powers_removes_only_eliminated_powers() {
+        let mut phase = Phase::new_fall_retreat(1902, 9);
+        phase.units = vec![a("g", "mun")];
+        phase.territories = vec![t("a", "boh"), t("g", "mun"), t("a", "tyr"), t("g", "ruh")];
+
+        let released = phase.release_territories_of_eliminated_powers();
+
+        assert_eq!(released, vec![t("a", "boh"), t("a", "tyr")]);
+        assert_eq!(phase.territories, vec![t("g", "mun"), t("g", "ruh")]);
+    }
+
+    /// 秋の撤退フェイズで最後のユニットが解体され補給都市もない国は、そのフェイズの結果で占領情報が消える
+    #[test]
+    fn close_on_fall_retreat_releases_territories_of_eliminated_power() {
+        let mut current_phase = Phase::new_fall_retreat(1902, 9);
+        let mut dislodged = a("a", "tyr");
+        dislodged.set_dislodged_from(Some(p("mun")));
+        current_phase.units = vec![dislodged, a("g", "tyr"), a("g", "mun")];
+        current_phase.init_retreat_phase_orders();
+        current_phase.territories = vec![t("a", "tyr"), t("a", "boh"), t("g", "mun")];
+
+        let mut context = PhaseContext::new();
+        current_phase.close(&mut context);
+
+        let phases = context.phases();
+        assert!(matches!(phases[0].kind, PhaseKind::FallRetreat(_)));
+        // tyr はドイツが占領し、boh はオーストリアの占領が外れる
+        assert_eq!(phases[0].territories, vec![t("g", "tyr"), t("g", "mun")]);
+        // 後続のフェイズにも引き継がれる
+        let tail = phases.back().unwrap();
+        assert!(tail.territories.iter().all(|t| t.power != Power::Austria));
+    }
+
+    /// 調整フェイズで補給都市のない国のユニットがすべて解体されると、そのフェイズの結果で占領情報が消える
+    #[test]
+    fn close_on_adjustment_releases_territories_of_eliminated_power() {
+        let mut fall_retreat = Phase::new_fall_retreat(1902, 9);
+        fall_retreat.units = vec![a("a", "boh"), a("g", "mun")];
+        fall_retreat.territories = vec![t("a", "boh"), t("a", "gal"), t("g", "mun")];
+
+        let mut adjustment = Phase::new_adjustment(fall_retreat.year, fall_retreat.index);
+        adjustment.initialize(&fall_retreat);
+
+        let mut context = PhaseContext::new();
+        adjustment.close(&mut context);
+
+        let phases = context.phases();
+        assert!(matches!(phases[0].kind, PhaseKind::Adjustment(_)));
+        assert_eq!(phases[0].territories, vec![t("g", "mun")]);
+        assert!(matches!(phases[1].kind, PhaseKind::SpringMain(_)));
+        assert_eq!(phases[1].territories, vec![t("g", "mun")]);
+    }
+
+    /// 開戦前夜はどの国も滅亡していない扱いのため、占領情報を削除しない
+    #[test]
+    fn close_on_ready_does_not_release_territories() {
+        let mut ready = Phase::new_ready();
+        // 盤面の編集でオーストリアのユニットと補給都市を外した状態
+        ready.units.retain(|u| u.power != Power::Austria);
+        ready.territories.retain(|t| {
+            t.power != Power::Austria || !Province::from_code(t.code_with_coast()).is_some_and(Province::is_supply_center)
+        });
+        let expected = ready.territories.clone();
+        assert!(expected.iter().any(|t| t.power == Power::Austria));
+
+        let mut context = PhaseContext::new();
+        ready.close(&mut context);
+
+        let phases = context.phases();
+        assert_eq!(phases[0].territories, expected);
+        assert_eq!(phases[1].territories, expected);
     }
 }
 
