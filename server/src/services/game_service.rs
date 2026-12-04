@@ -138,6 +138,8 @@ pub(crate) struct SetUnitResult {
     pub old_unit: Option<Unit>,
     pub new_unit: Option<Unit>,
     pub changed: bool,
+    /// 編集で滅亡した国から外した占領情報
+    pub released_territories: Vec<Territory>,
 }
 
 ///
@@ -162,6 +164,8 @@ pub(crate) struct SetTerritoryResult {
     pub old_power: Option<Power>,
     pub new_power: Option<Power>,
     pub changed: bool,
+    /// 編集で滅亡した国から外した占領情報（編集対象の地域は含まない）
+    pub released_territories: Vec<Territory>,
 }
 
 ///
@@ -924,6 +928,7 @@ where
                 old_unit,
                 new_unit,
                 changed: false,
+                released_territories: Vec::new(),
             });
         }
 
@@ -948,6 +953,12 @@ where
             }
         }
 
+        // 削除・置換したユニットの国が滅亡した場合は、その国の占領情報を外す
+        let released_territories = match old_unit {
+            Some(unit) => release_territories_if_eliminated_by_edit(phase, unit.power),
+            None => Vec::new(),
+        };
+
         self.game_repository.update(&updated_game).map_err(SetUnitError::Repository)?;
 
         Ok(SetUnitResult {
@@ -955,6 +966,7 @@ where
             old_unit,
             new_unit,
             changed: true,
+            released_territories,
         })
     }
 
@@ -1014,6 +1026,7 @@ where
                 old_power,
                 new_power,
                 changed: false,
+                released_territories: Vec::new(),
             });
         }
 
@@ -1022,6 +1035,12 @@ where
         if let Some(power) = new_power {
             phase.territories.push(Territory::new(power, base_code));
         }
+
+        // 占領を外した・置き換えた国が滅亡した場合は、その国の残りの占領情報も外す
+        let released_territories = match old_power {
+            Some(power) => release_territories_if_eliminated_by_edit(phase, power),
+            None => Vec::new(),
+        };
 
         self.game_repository
             .update(&updated_game)
@@ -1033,6 +1052,7 @@ where
             old_power,
             new_power,
             changed: true,
+            released_territories,
         })
     }
 
@@ -1317,6 +1337,19 @@ where
 
         Ok(ListGamesResult { games, total })
     }
+}
+
+///
+/// 盤面の編集で指定国が滅亡した場合に、その国の占領情報をすべて外す
+///
+/// 開戦前夜はどの国も滅亡していない扱いのため、何もしない。
+/// 外した占領情報を返す。
+///
+fn release_territories_if_eliminated_by_edit(phase: &mut Phase, power: Power) -> Vec<Territory> {
+    if matches!(phase.kind, crate::domain::PhaseKind::Ready(_)) {
+        return Vec::new();
+    }
+    phase.release_territories_if_eliminated(&power)
 }
 
 ///
@@ -4456,6 +4489,177 @@ mod tests {
                 unit
             );
         }
+    }
+
+    /// 盤面編集の対象とする、最新フェイズが春のメインフェイズの卓を返す
+    fn sample_spring_main_board_game(owner_uuid: Uuid, units: Vec<Unit>, territories: Vec<Territory>) -> Game {
+        let mut game = sample_in_progress_game(owner_uuid);
+        let phase = game.phases.last_mut().unwrap();
+        for unit in &units {
+            phase.orders.push(crate::domain::Order::new_hold(unit.power, *unit));
+        }
+        phase.units = units;
+        phase.territories = territories;
+        game
+    }
+
+    fn delete_unit_command(game_uuid: Uuid, location: &str, season: &str) -> SetUnitCommand {
+        SetUnitCommand {
+            access_token: "token-owner".to_string(),
+            game_uuid,
+            location: location.to_string(),
+            unit: None,
+            season: season.to_string(),
+        }
+    }
+
+    fn territory_command(game_uuid: Uuid, code: &str, power: Option<&str>) -> SetTerritoryCommand {
+        SetTerritoryCommand {
+            access_token: "token-owner".to_string(),
+            game_uuid,
+            code: code.to_string(),
+            power: power.map(str::to_string),
+            season: "1901s".to_string(),
+        }
+    }
+
+    /// 補給都市のない国の最後のユニットを削除すると、その国の占領情報も外れる
+    #[test]
+    fn set_unit_delete_last_unit_of_power_without_supply_centers_releases_its_territories() {
+        let owner_uuid = Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record(owner_uuid)]);
+        let game = sample_spring_main_board_game(
+            owner_uuid,
+            vec![Unit::new_army(Power::France, Province::from_code("bur").unwrap())],
+            vec![
+                Territory::new(Power::France, "pic"),
+                Territory::new(Power::Germany, "mun"),
+                Territory::new(Power::France, "gas"),
+            ],
+        );
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new(vec![game]));
+
+        let result = service
+            .set_unit(delete_unit_command(game_uuid, "bur", "1901s"))
+            .expect("should succeed");
+
+        assert_eq!(
+            result.released_territories,
+            vec![Territory::new(Power::France, "pic"), Territory::new(Power::France, "gas")]
+        );
+        let phase = result.game.phases.last().unwrap();
+        assert_eq!(phase.territories, vec![Territory::new(Power::Germany, "mun")]);
+    }
+
+    /// 補給都市が残っている国は、最後のユニットを削除しても占領情報が残る
+    #[test]
+    fn set_unit_delete_last_unit_keeps_territories_when_supply_center_remains() {
+        let owner_uuid = Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record(owner_uuid)]);
+        let territories = vec![Territory::new(Power::France, "par"), Territory::new(Power::France, "pic")];
+        let game = sample_spring_main_board_game(
+            owner_uuid,
+            vec![Unit::new_army(Power::France, Province::from_code("par").unwrap())],
+            territories.clone(),
+        );
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new(vec![game]));
+
+        let result = service
+            .set_unit(delete_unit_command(game_uuid, "par", "1901s"))
+            .expect("should succeed");
+
+        assert!(result.released_territories.is_empty());
+        assert_eq!(result.game.phases.last().unwrap().territories, territories);
+    }
+
+    /// 開戦前夜はどの国も滅亡していない扱いのため、最後のユニットを削除しても占領情報は残る
+    #[test]
+    fn set_unit_delete_in_ready_phase_does_not_release_territories() {
+        let owner_uuid = Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record(owner_uuid)]);
+        let mut ready = Phase::new_ready();
+        ready.units = vec![Unit::new_army(Power::France, Province::from_code("bur").unwrap())];
+        ready.territories = vec![Territory::new(Power::France, "pic")];
+        let game = sample_board_game(owner_uuid, ready, GameStatus::Ready);
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new(vec![game]));
+
+        let result = service
+            .set_unit(delete_unit_command(game_uuid, "bur", "ready"))
+            .expect("should succeed");
+
+        assert!(result.released_territories.is_empty());
+        assert_eq!(
+            result.game.phases.last().unwrap().territories,
+            vec![Territory::new(Power::France, "pic")]
+        );
+    }
+
+    /// ユニットのない国の最後の補給都市の占領を外すと、残りの占領情報も外れる
+    #[test]
+    fn set_territory_release_last_supply_center_releases_remaining_territories() {
+        let owner_uuid = Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record(owner_uuid)]);
+        let game = sample_spring_main_board_game(
+            owner_uuid,
+            Vec::new(),
+            vec![Territory::new(Power::France, "par"), Territory::new(Power::France, "pic")],
+        );
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new(vec![game]));
+
+        let result = service
+            .set_territory(territory_command(game_uuid, "par", None))
+            .expect("should succeed");
+
+        assert_eq!(result.released_territories, vec![Territory::new(Power::France, "pic")]);
+        assert!(result.game.phases.last().unwrap().territories.is_empty());
+    }
+
+    /// 最後の補給都市を他国に置き換えると、元の国の残りの占領情報が外れ、置き換えた占領は残る
+    #[test]
+    fn set_territory_replace_last_supply_center_releases_old_power_territories() {
+        let owner_uuid = Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record(owner_uuid)]);
+        let game = sample_spring_main_board_game(
+            owner_uuid,
+            Vec::new(),
+            vec![Territory::new(Power::Germany, "mun"), Territory::new(Power::Germany, "ruh")],
+        );
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new(vec![game]));
+
+        let result = service
+            .set_territory(territory_command(game_uuid, "mun", Some("f")))
+            .expect("should succeed");
+
+        assert_eq!(result.released_territories, vec![Territory::new(Power::Germany, "ruh")]);
+        assert_eq!(
+            result.game.phases.last().unwrap().territories,
+            vec![Territory::new(Power::France, "mun")]
+        );
+    }
+
+    /// 滅亡している国に占領を設定しても、設定した占領は外さない（盤面の編集で国を復活させる途中を妨げない）
+    #[test]
+    fn set_territory_put_on_eliminated_power_keeps_new_territory() {
+        let owner_uuid = Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record(owner_uuid)]);
+        let game = sample_spring_main_board_game(owner_uuid, Vec::new(), Vec::new());
+        let game_uuid = game.uuid;
+        let service = GameService::new(user_repository, InMemoryGameRepository::new(vec![game]));
+
+        let result = service
+            .set_territory(territory_command(game_uuid, "pic", Some("f")))
+            .expect("should succeed");
+
+        assert!(result.released_territories.is_empty());
+        assert_eq!(
+            result.game.phases.last().unwrap().territories,
+            vec![Territory::new(Power::France, "pic")]
+        );
     }
 
     #[test]

@@ -150,6 +150,7 @@ impl SqliteGameRepository {
 
         self.add_game_players_is_idle_column()?;
         self.migrate_ready_phase_initial_territories()?;
+        self.migrate_release_eliminated_power_territories()?;
 
         Ok(())
     }
@@ -179,18 +180,16 @@ impl SqliteGameRepository {
         Ok(())
     }
 
-    /// 開戦前夜の初期占領地に補給都市でない本国の陸地を加える移行処理の名前
-    const MIGRATION_READY_INITIAL_TERRITORIES: &'static str = "20261125_04_ready_phase_initial_non_supply_territories";
-
     ///
-    /// 最新フェイズが開戦前夜の卓に、補給都市でない本国の陸地 20 か所の占領情報を加える（1 回だけ実行する）
+    /// 移行処理を 1 回だけ実行する
     ///
-    /// - すでに開戦している卓（開戦前夜より後のフェイズを持つ卓）は変更しない。
-    /// - 占領情報がすでにある地域（盤面の編集で別の国にしたものを含む）は上書きしない。
-    /// - 実行済みの記録を `schema_migrations` に残し、2 回目以降の起動では実行しない
-    ///   （移行後に盤面の編集で占領を外した地域が、再起動で戻らないようにするため）。
+    /// 実行済みの記録を `schema_migrations` に残し、2 回目以降の起動では実行しない。
+    /// `apply` には移行処理のトランザクションと実行時刻（RFC 3339）を渡す。
     ///
-    fn migrate_ready_phase_initial_territories(&self) -> Result<(), RepositoryError> {
+    fn run_migration_once<F>(&self, name: &str, apply: F) -> Result<(), RepositoryError>
+    where
+        F: FnOnce(&Transaction<'_>, &str) -> Result<(), RepositoryError>,
+    {
         let mut connection = self
             .connection
             .lock()
@@ -214,7 +213,7 @@ impl SqliteGameRepository {
         let applied: bool = transaction
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name = ?1)",
-                params![Self::MIGRATION_READY_INITIAL_TERRITORIES],
+                params![name],
                 |row| row.get(0),
             )
             .map_err(|error| RepositoryError::Unavailable(format!("query schema_migrations: {}", error)))?;
@@ -222,56 +221,13 @@ impl SqliteGameRepository {
             return Ok(());
         }
 
-        // 最新フェイズ（phase_index が最大）を持つ行だけを取り出す
-        let rows: Vec<(i64, String, String)> = {
-            let mut statement = transaction
-                .prepare(
-                    r#"
-                    SELECT p.id, p.phase_kind, p.territories
-                    FROM game_phases p
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM game_phases q
-                        WHERE q.game_uuid = p.game_uuid AND q.phase_index > p.phase_index
-                    )
-                    "#,
-                )
-                .map_err(|error| RepositoryError::Unavailable(format!("prepare latest phases query: {}", error)))?;
-            statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                .map_err(|error| RepositoryError::Unavailable(format!("query latest phases: {}", error)))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| RepositoryError::Unavailable(format!("collect latest phases: {}", error)))?
-        };
-
         let now = Utc::now().to_rfc3339();
-        for (phase_id, kind_text, territories_text) in rows {
-            if !matches!(Self::deserialize_phase_kind(&kind_text)?, PhaseKind::Ready(_)) {
-                continue;
-            }
-
-            let mut territories = Self::deserialize_territories(&territories_text)?;
-            let before = territories.len();
-            for territory in Phase::initial_non_supply_territories() {
-                if territories.iter().all(|t| t.code() != territory.code()) {
-                    territories.push(territory);
-                }
-            }
-            if territories.len() == before {
-                continue;
-            }
-
-            transaction
-                .execute(
-                    "UPDATE game_phases SET territories = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![Self::serialize_territories(&territories), now, phase_id],
-                )
-                .map_err(|error| RepositoryError::Unavailable(format!("update ready phase territories: {}", error)))?;
-        }
+        apply(&transaction, &now)?;
 
         transaction
             .execute(
                 "INSERT INTO schema_migrations (name, applied_at) VALUES (?1, ?2)",
-                params![Self::MIGRATION_READY_INITIAL_TERRITORIES, now],
+                params![name, now],
             )
             .map_err(|error| RepositoryError::Unavailable(format!("insert schema_migrations: {}", error)))?;
 
@@ -280,6 +236,125 @@ impl SqliteGameRepository {
             .map_err(|error| RepositoryError::Unavailable(format!("commit migration transaction: {}", error)))?;
 
         Ok(())
+    }
+
+    /// 開戦前夜の初期占領地に補給都市でない本国の陸地を加える移行処理の名前
+    const MIGRATION_READY_INITIAL_TERRITORIES: &'static str = "20261125_04_ready_phase_initial_non_supply_territories";
+
+    ///
+    /// 最新フェイズが開戦前夜の卓に、補給都市でない本国の陸地 20 か所の占領情報を加える（1 回だけ実行する）
+    ///
+    /// - すでに開戦している卓（開戦前夜より後のフェイズを持つ卓）は変更しない。
+    /// - 占領情報がすでにある地域（盤面の編集で別の国にしたものを含む）は上書きしない。
+    /// - 実行済みの記録を `schema_migrations` に残し、2 回目以降の起動では実行しない
+    ///   （移行後に盤面の編集で占領を外した地域が、再起動で戻らないようにするため）。
+    ///
+    fn migrate_ready_phase_initial_territories(&self) -> Result<(), RepositoryError> {
+        self.run_migration_once(Self::MIGRATION_READY_INITIAL_TERRITORIES, |transaction, now| {
+            // 最新フェイズ（phase_index が最大）を持つ行だけを取り出す
+            let rows: Vec<(i64, String, String)> = {
+                let mut statement = transaction
+                    .prepare(
+                        r#"
+                        SELECT p.id, p.phase_kind, p.territories
+                        FROM game_phases p
+                        WHERE NOT EXISTS (
+                            SELECT 1 FROM game_phases q
+                            WHERE q.game_uuid = p.game_uuid AND q.phase_index > p.phase_index
+                        )
+                        "#,
+                    )
+                    .map_err(|error| RepositoryError::Unavailable(format!("prepare latest phases query: {}", error)))?;
+                statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .map_err(|error| RepositoryError::Unavailable(format!("query latest phases: {}", error)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| RepositoryError::Unavailable(format!("collect latest phases: {}", error)))?
+            };
+
+            for (phase_id, kind_text, territories_text) in rows {
+                if !matches!(Self::deserialize_phase_kind(&kind_text)?, PhaseKind::Ready(_)) {
+                    continue;
+                }
+
+                let mut territories = Self::deserialize_territories(&territories_text)?;
+                let before = territories.len();
+                for territory in Phase::initial_non_supply_territories() {
+                    if territories.iter().all(|t| t.code() != territory.code()) {
+                        territories.push(territory);
+                    }
+                }
+                if territories.len() == before {
+                    continue;
+                }
+
+                transaction
+                    .execute(
+                        "UPDATE game_phases SET territories = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![Self::serialize_territories(&territories), now, phase_id],
+                    )
+                    .map_err(|error| RepositoryError::Unavailable(format!("update ready phase territories: {}", error)))?;
+            }
+
+            Ok(())
+        })
+    }
+
+    /// 滅亡した国の占領情報を外す移行処理の名前
+    const MIGRATION_RELEASE_ELIMINATED_TERRITORIES: &'static str = "20261205_01_release_eliminated_power_territories";
+
+    ///
+    /// 保存済みのフェイズから、滅亡した国（ユニットも補給都市も持たない国）の占領情報を外す（1 回だけ実行する）
+    ///
+    /// - 滅亡したフェイズの結果から占領を外す今の進行処理に合わせ、最新フェイズだけでなく過去のフェイズも直す。
+    /// - 開戦前夜はどの国も滅亡していない扱いのため変更しない。
+    /// - 感想戦は直前のフェイズの盤面を引き継ぐため、ほかのフェイズと同じく直す。
+    ///
+    fn migrate_release_eliminated_power_territories(&self) -> Result<(), RepositoryError> {
+        self.run_migration_once(Self::MIGRATION_RELEASE_ELIMINATED_TERRITORIES, |transaction, now| {
+            let rows: Vec<(i64, i32, i32, String, String, String)> = {
+                let mut statement = transaction
+                    .prepare("SELECT id, phase_index, phase_year, phase_kind, units, territories FROM game_phases")
+                    .map_err(|error| RepositoryError::Unavailable(format!("prepare phases query: {}", error)))?;
+                statement
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+                    })
+                    .map_err(|error| RepositoryError::Unavailable(format!("query phases: {}", error)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| RepositoryError::Unavailable(format!("collect phases: {}", error)))?
+            };
+
+            for (phase_id, index, year, kind_text, units_text, territories_text) in rows {
+                let kind = Self::deserialize_phase_kind(&kind_text)?;
+                if matches!(kind, PhaseKind::Ready(_)) {
+                    continue;
+                }
+
+                let mut phase = Phase {
+                    game_number: None,
+                    index,
+                    year,
+                    orders: Vec::new(),
+                    units: Self::deserialize_units(&units_text)?,
+                    territories: Self::deserialize_territories(&territories_text)?,
+                    standoff_codes: Vec::new(),
+                    kind,
+                };
+                if phase.release_territories_of_eliminated_powers().is_empty() {
+                    continue;
+                }
+
+                transaction
+                    .execute(
+                        "UPDATE game_phases SET territories = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![Self::serialize_territories(&phase.territories), now, phase_id],
+                    )
+                    .map_err(|error| RepositoryError::Unavailable(format!("update phase territories: {}", error)))?;
+            }
+
+            Ok(())
+        })
     }
 
     /// ゲームステータスを文字列に変換する
@@ -2617,5 +2692,98 @@ mod migration_tests {
         let restored = find(&repository, uuid);
         assert_eq!(restored.phases[0].territories.len(), 41);
         assert!(restored.phases[0].territories.iter().all(|t| t.code() != "gas"));
+    }
+
+    /// 滅亡国の占領解除の移行処理を未実行の状態に戻してから再実行する
+    fn rerun_release_migration(repository: &SqliteGameRepository) {
+        repository
+            .connection
+            .lock()
+            .expect("lock")
+            .execute(
+                "DELETE FROM schema_migrations WHERE name = ?1",
+                params![SqliteGameRepository::MIGRATION_RELEASE_ELIMINATED_TERRITORIES],
+            )
+            .expect("reset schema_migrations");
+        repository
+            .migrate_release_eliminated_power_territories()
+            .expect("migration should succeed");
+    }
+
+    fn army(power: Power, code: &str) -> Unit {
+        Unit::new_army(power, Province::from_code(code).expect("valid province"))
+    }
+
+    fn phase_with(mut phase: Phase, units: Vec<Unit>, territories: Vec<Territory>) -> Phase {
+        phase.units = units;
+        phase.territories = territories;
+        phase
+    }
+
+    #[test]
+    fn release_migration_removes_eliminated_power_territories_from_all_phases_except_ready() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+
+        let austria_boh = Territory::new(Power::Austria, "boh");
+        let germany_mun = Territory::new(Power::Germany, "mun");
+        let phases = vec![
+            // 開戦前夜：盤面の編集でオーストリアのユニットと補給都市を外していても変更しない
+            phase_with(
+                Phase::new_ready(),
+                vec![army(Power::Germany, "mun")],
+                vec![austria_boh.clone(), germany_mun.clone()],
+            ),
+            // 春：オーストリアは補給都市がないがユニットが残っているので変更しない
+            phase_with(
+                Phase::new_spring_main(1902, 5),
+                vec![army(Power::Austria, "boh"), army(Power::Germany, "mun")],
+                vec![austria_boh.clone(), germany_mun.clone()],
+            ),
+            // 調整：ユニットが解体されて滅亡したので外す
+            phase_with(
+                Phase::new_adjustment(1902, 8),
+                vec![army(Power::Germany, "mun")],
+                vec![austria_boh.clone(), germany_mun.clone()],
+            ),
+            // 感想戦：直前の盤面を引き継いでいるので外す
+            phase_with(
+                Phase::new_debrief(1902, 9),
+                vec![army(Power::Germany, "mun")],
+                vec![austria_boh.clone(), germany_mun.clone()],
+            ),
+        ];
+        let game = sample_game(phases);
+        let uuid = game.uuid;
+        repository.insert(NewGame { game }).expect("insert");
+
+        rerun_release_migration(&repository);
+
+        let restored = find(&repository, uuid);
+        assert_eq!(restored.phases[0].territories, vec![austria_boh.clone(), germany_mun.clone()]);
+        assert_eq!(restored.phases[1].territories, vec![austria_boh, germany_mun.clone()]);
+        assert_eq!(restored.phases[2].territories, vec![germany_mun.clone()]);
+        assert_eq!(restored.phases[3].territories, vec![germany_mun]);
+    }
+
+    #[test]
+    fn release_migration_runs_only_once() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+
+        let game = sample_game(vec![phase_with(
+            Phase::new_spring_main(1903, 10),
+            Vec::new(),
+            vec![Territory::new(Power::Austria, "boh")],
+        )]);
+        let uuid = game.uuid;
+        repository.insert(NewGame { game }).expect("insert");
+
+        // 起動時に実行済みの記録があるため、再実行しても変更しない
+        repository
+            .migrate_release_eliminated_power_territories()
+            .expect("migration should succeed");
+        assert_eq!(find(&repository, uuid).phases[0].territories.len(), 1);
+
+        rerun_release_migration(&repository);
+        assert!(find(&repository, uuid).phases[0].territories.is_empty());
     }
 }

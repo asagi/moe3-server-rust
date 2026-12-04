@@ -715,6 +715,7 @@ where
             }
             (None, None) => {}
         }
+        append_released_territory_messages(message_repository, game_uuid, &turn, &result.released_territories);
     }
 
     let unit_body = result.new_unit.map(|u| UnitResponseBody {
@@ -838,6 +839,26 @@ where
     }
 }
 
+/// 盤面の編集で滅亡した国から外した占領情報について、占領解放のシステムメッセージを保存する
+fn append_released_territory_messages(
+    message_repository: &SqliteMessageRepository,
+    game_uuid: Uuid,
+    turn: &str,
+    released_territories: &[crate::domain::Territory],
+) {
+    for territory in released_territories {
+        let Some(province) = crate::Province::from_code(territory.code_with_coast()) else {
+            continue;
+        };
+        if let Err(error) = message_repository.append_territory_released_message(game_uuid, turn, province, territory.power) {
+            eprintln!(
+                "failed to persist TerritoryReleased message (game_uuid={}): {}",
+                game_uuid, error
+            );
+        }
+    }
+}
+
 /// 占領情報編集リクエストハンドラ関数
 fn handle_set_territory<U, G>(
     service: &GameService<U, G>,
@@ -895,6 +916,7 @@ where
             }
             (None, None) => {}
         }
+        append_released_territory_messages(message_repository, game_uuid, &turn, &result.released_territories);
     }
 
     Ok(SetTerritoryResponse {
@@ -4178,6 +4200,59 @@ mod tests {
         assert_eq!(response.game_uuid, game_uuid);
         assert!(response.unit.is_none(), "unit should be absent when removed");
         assert_eq!(response.location, "par");
+    }
+
+    /// 補給都市のない国の最後のユニットを削除すると、外れた占領ごとに占領解放のメッセージが残る
+    #[test]
+    fn handle_set_unit_records_released_territory_messages_when_power_is_eliminated() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![UserRecord {
+            id: 1,
+            uuid: owner_uuid,
+            discord_user_id: "discord-owner".to_string(),
+            username: "owner".to_string(),
+            global_name: None,
+            avatar_hash: None,
+            avatar_url: None,
+            access_token: "token-owner".to_string(),
+            last_access_at: Utc::now(),
+            is_admin: false,
+        }]);
+        let mut game = sample_in_progress_game_for_handler(owner_uuid);
+        let phase = game.phases.last_mut().unwrap();
+        phase.units.push(crate::domain::Unit::new_army(
+            crate::domain::Power::France,
+            crate::Province::from_code("bur").unwrap(),
+        ));
+        phase.territories = vec![
+            crate::domain::Territory::new(crate::domain::Power::France, "pic"),
+            crate::domain::Territory::new(crate::domain::Power::France, "gas"),
+        ];
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let service = GameService::new(user_repository, game_repository);
+        let message_repository = new_test_message_repository();
+
+        handle_set_unit(
+            &service,
+            &message_repository,
+            SetUnitRequest {
+                authorization: "Bearer token-owner".to_string(),
+                game_uuid,
+                unit: None,
+                location: "bur".to_string(),
+                season: "1901s".to_string(),
+            },
+        )
+        .expect("should succeed");
+
+        let notice_types: Vec<String> = message_repository
+            .find_by_game_and_season(game_uuid, "1901s", None)
+            .expect("find messages")
+            .into_iter()
+            .filter_map(|m| m.notice.map(|n| n.notice_type))
+            .collect();
+        assert_eq!(notice_types, vec!["unit_removed", "territory_released", "territory_released"]);
     }
 
     #[test]

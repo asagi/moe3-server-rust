@@ -65,7 +65,7 @@ impl Game {
         if matches!(latest.kind, PhaseKind::Ready(_) | PhaseKind::Debrief(_)) {
             return false;
         }
-        latest.count_units(&power) == 0 && latest.count_supply_centers(&power) == 0
+        latest.is_eliminated(&power)
     }
 
     /// 現在フェイズからターン文字列を返す（例: ready, 1901s, 1901f, debrief）
