@@ -19,6 +19,7 @@ use super::RepositoryError;
 use super::SystemNoticeCatalog;
 use super::Unit;
 use super::User;
+use super::sqlite_connection::configure_file_connection;
 
 // ============================================================================
 // definitions
@@ -827,8 +828,10 @@ impl SqliteMessageRepository {
 
     /// メッセージ DB 接続を開く
     fn open_connection(&self) -> Result<Connection, RepositoryError> {
-        Connection::open(&self.message_database_path)
-            .map_err(|error| RepositoryError::Unavailable(format!("open message sqlite: {}", error)))
+        let connection = Connection::open(&self.message_database_path)
+            .map_err(|error| RepositoryError::Unavailable(format!("open message sqlite: {}", error)))?;
+        configure_file_connection(&connection)?;
+        Ok(connection)
     }
 
     /// スキーマを初期化する

@@ -53,6 +53,15 @@ cargo test
 cargo llvm-cov --summary-only
 ```
 
+## 運用
+
+- メイン DB（`moe3.main.db`）とメッセージ DB（`moe3.messages.db`）は SQLite の WAL モードで動作します。
+- サーバーの動作中は、`*.db-wal` / `*.db-shm` を消したり、DB ファイルだけをコピーしたりしないでください。
+- 動作中のバックアップは `sqlite3 moe3.main.db ".backup 退避先のファイル"` で取ります。
+- 本番の DB を sqlite3 やビューアで覗くことはできますが、書き込み用のトランザクションを開いたままにするとサーバーの書き込みが止まります。
+
+詳しくは [データベースの運用](docs/database-operation.md) を参照してください。
+
 ## 主要ドメイン型（`server::domain`）
 
 - `Order`
