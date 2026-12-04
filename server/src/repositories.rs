@@ -4,6 +4,7 @@
 
 mod error;
 mod game_repository;
+mod sqlite_connection;
 mod sqlite_game_repository;
 mod sqlite_message_repository;
 mod sqlite_user_repository;

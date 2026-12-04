@@ -37,6 +37,7 @@ use super::Regulation;
 use super::RepositoryError;
 use super::Territory;
 use super::Unit;
+use super::sqlite_connection::configure_file_connection;
 
 // ============================================================================
 // definitions
@@ -58,6 +59,7 @@ impl SqliteGameRepository {
     pub(crate) fn new(database_path: &str) -> Result<Self, RepositoryError> {
         let connection =
             Connection::open(database_path).map_err(|error| RepositoryError::Unavailable(format!("open sqlite: {}", error)))?;
+        configure_file_connection(&connection)?;
 
         let repository = Self {
             connection: Arc::new(Mutex::new(connection)),

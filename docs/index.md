@@ -9,4 +9,5 @@
 
 - [卓更新フロー](game-update-flow.md)
 - [排他制御](locking-control.md)
+- [データベースの運用](database-operation.md)
 - [API ドキュメント](api/index.md)
