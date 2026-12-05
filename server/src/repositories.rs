@@ -7,6 +7,7 @@ mod game_repository;
 mod sqlite_connection;
 mod sqlite_game_repository;
 mod sqlite_message_repository;
+mod sqlite_order_submission_repository;
 mod sqlite_user_repository;
 mod user_repository;
 
@@ -26,6 +27,9 @@ pub(crate) use sqlite_message_repository::NewChatMessage;
 pub(crate) use sqlite_message_repository::ReadStateKey;
 pub(crate) use sqlite_message_repository::ReadStateRecord;
 pub(crate) use sqlite_message_repository::SqliteMessageRepository;
+pub(crate) use sqlite_order_submission_repository::NewOrderSubmission;
+pub(crate) use sqlite_order_submission_repository::OrderSubmissionRecord;
+pub(crate) use sqlite_order_submission_repository::SqliteOrderSubmissionRepository;
 pub(crate) use sqlite_user_repository::SqliteUserRepository;
 pub(crate) use user_repository::DiscordProfile;
 pub(crate) use user_repository::NewUser;

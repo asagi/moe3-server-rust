@@ -6,7 +6,7 @@
 
 | DB | 既定のパス | 環境変数 | 内容 |
 |---|---|---|---|
-| メイン DB | `moe3.main.db` | `MAIN_DATABASE_PATH` | ユーザー・卓・局面・命令 |
+| メイン DB | `moe3.main.db` | `MAIN_DATABASE_PATH` | ユーザー・卓・局面・命令・命令の確定の履歴 |
 | メッセージ DB | `moe3.messages.db` | `MESSAGES_DATABASE_PATH` | チャット・システム通知・既読の位置 |
 
 どちらも **WAL モード**（`journal_mode=WAL`）で動かしている。
@@ -76,3 +76,65 @@ sqlite3 や DB ビューアで、動作中の DB を読むことはできる（W
 ### 置き場所
 
 WAL は共有メモリ（`-shm`）を使うため、**ネットワークファイルシステム（NFS など）上には置けない**。ローカルのファイルシステムに置く。
+
+---
+
+## 命令の確定の履歴（`order_submissions`）
+
+メイン DB の `order_submissions` に、[命令の確定 API](api/games-game-uuid-orders__put.md)（`PUT /games/:game_uuid/orders`）を受けるたびに 1 行足す（追記だけ。更新・削除はしない）。
+成功したときも失敗したときも残す。認証に失敗したリクエスト（401）は残さない。
+
+`game_phase_orders` は卓を保存するたびにそのフェイズの全命令を消して入れ直すため、履歴は残らず、`created_at` / `updated_at` もその国が確定した時刻にならない。
+「確定したはずなのに前の命令で解決された」といった問い合わせは、この表で調べる。
+
+| 列 | 内容 |
+|---|---|
+| `id` | 連番 |
+| `game_uuid` | 卓の UUID |
+| `user_uuid` | 命令を確定したユーザー（視点変更中は切り替え先のユーザー） |
+| `actor_user_uuid` | 視点変更で実際に操作した管理者。視点変更していなければ NULL |
+| `power` | 担当国の記号（`e` / `f` / `g` / `i` / `a` / `r` / `t`）。卓が無い・参加者でない・担当国がないときは NULL |
+| `season` / `phase_kind` | リクエストボディの値（フロントが見ていたフェイズ） |
+| `orders_json` | リクエストボディの `orders`（JSON。値の無いフィールドは省略） |
+| `status` | 返した HTTP ステータス（200 / 400 / 403 / 404 / 409 / 500） |
+| `error_code` | 失敗したときのエラーコード（`invalid_order` / `forbidden` / `not_found` / `phase_conflict` / `repository_error`）。成功なら NULL |
+| `created_at` | 受けた時刻（**UTC**、RFC 3339。例：`2026-12-05T12:03:41.123456789+00:00`） |
+
+- 卓を消す処理は無いため、履歴も消さない。
+- 書き込みは命令の確定とは別に行う。書き込みに失敗しても命令の確定は成功し、標準エラー出力に `failed to record order submission: ...` が出る。
+- 標準出力にも、受けるたびに `[orders] game=... user=... power=e season=1902s phase=main status=200 count=4` の形で 1 行出る（視点変更中は `actor=...`、失敗したときは `error=...` も付く）。DB を見られないときはこちらを探す。
+- 管理者は API（[`GET /games/:game_uuid/order-submissions`](api/games-game-uuid-order-submissions__get.md)）でも見られる。
+
+### 調べるときの SQL の例
+
+卓の確定の履歴を古い順に見る。
+
+```sql
+SELECT created_at, power, season, phase_kind, status, error_code, orders_json
+FROM order_submissions
+WHERE game_uuid = '<卓の UUID>'
+ORDER BY id;
+```
+
+ユーザー名と、時刻を JST で出す（特定の国・シーズンに絞る）。
+
+```sql
+SELECT s.id,
+       datetime(s.created_at, '+9 hours') AS created_at_jst,
+       u.username,
+       a.username AS actor,
+       s.power, s.season, s.phase_kind, s.status, s.error_code, s.orders_json
+FROM order_submissions s
+JOIN users u ON u.uuid = s.user_uuid
+LEFT JOIN users a ON a.uuid = s.actor_user_uuid
+WHERE s.game_uuid = '<卓の UUID>'
+  AND s.power = 'e'
+  AND s.season = '1902s'
+ORDER BY s.id;
+```
+
+本番の DB は読み取り専用で開く（[本番の DB を覗くとき](#本番の-db-を覗くとき)）。
+
+```bash
+sqlite3 -readonly moe3.main.db
+```
