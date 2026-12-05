@@ -43,6 +43,7 @@ use super::GameService;
 use super::GlobalPreHandler;
 use super::SqliteGameRepository;
 use super::SqliteMessageRepository;
+use super::SqliteOrderSubmissionRepository;
 use super::SqliteUserRepository;
 use super::UserRepository;
 use super::handlers::delete_admin_games_territories;
@@ -52,6 +53,7 @@ use super::handlers::get_games;
 use super::handlers::get_games_board;
 use super::handlers::get_games_logs;
 use super::handlers::get_games_messages_stream;
+use super::handlers::get_games_order_submissions;
 use super::handlers::get_games_orders;
 use super::handlers::get_games_read_state;
 use super::handlers::get_games_result;
@@ -89,6 +91,16 @@ const ADMIN_VIEW_HEADER: HeaderName = HeaderName::from_static("x-admin-view");
 const LAST_EVENT_ID_HEADER: HeaderName = HeaderName::from_static("last-event-id");
 
 ///
+/// リクエストした本人のアクセストークン（リクエストの拡張）
+///
+/// 成り代わり（`X-Impersonate-User-Name`）では Authorization ヘッダを切り替え先のトークンに差し替えるため、
+/// 差し替える前の本人のトークンをグローバルプリハンドラがリクエストの拡張に入れておく。
+/// Authorization ヘッダにトークンが無いリクエストには入れない。
+///
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RequesterAccessToken(pub String);
+
+///
 /// ルーター起動パラメータ構造体
 ///
 pub(crate) struct AppState<U, G, D>
@@ -99,6 +111,7 @@ where
 {
     pub user_repository: Arc<U>,
     pub message_repository: Arc<SqliteMessageRepository>,
+    pub order_submission_repository: Arc<SqliteOrderSubmissionRepository>,
     pub game_service: Arc<GameService<U, G>>,
     pub auth_service: Arc<AuthService<U, D>>,
     pub pre_handler: Arc<GlobalPreHandler<U, G>>,
@@ -115,6 +128,7 @@ where
     pub(crate) fn new(
         user_repository: U,
         message_repository: SqliteMessageRepository,
+        order_submission_repository: SqliteOrderSubmissionRepository,
         game_service: GameService<U, G>,
         auth_service: AuthService<U, D>,
         pre_handler: GlobalPreHandler<U, G>,
@@ -122,6 +136,7 @@ where
         Self {
             user_repository: Arc::new(user_repository),
             message_repository: Arc::new(message_repository),
+            order_submission_repository: Arc::new(order_submission_repository),
             game_service: Arc::new(game_service),
             auth_service: Arc::new(auth_service),
             pre_handler: Arc::new(pre_handler),
@@ -141,6 +156,7 @@ where
         Self {
             user_repository: Arc::clone(&self.user_repository),
             message_repository: Arc::clone(&self.message_repository),
+            order_submission_repository: Arc::clone(&self.order_submission_repository),
             game_service: Arc::clone(&self.game_service),
             auth_service: Arc::clone(&self.auth_service),
             pre_handler: Arc::clone(&self.pre_handler),
@@ -169,6 +185,7 @@ pub async fn serve(
     let user_repository = SqliteUserRepository::new(main_db_path)?;
     let message_repository = SqliteMessageRepository::new(messages_db_path);
     let game_repository = SqliteGameRepository::new(main_db_path)?;
+    let order_submission_repository = SqliteOrderSubmissionRepository::new(main_db_path)?;
     let game_service = GameService::new(user_repository.clone(), game_repository.clone());
     // reqwest の blocking クライアントは非同期コンテキスト内で生成すると panic するため、ブロッキングスレッドで生成する
     let discord_api_client = tokio::task::spawn_blocking(DiscordApiClient::new).await?;
@@ -177,6 +194,7 @@ pub async fn serve(
     let state = AppState::new(
         user_repository.clone(),
         message_repository,
+        order_submission_repository,
         game_service,
         auth_service,
         pre_handler,
@@ -272,6 +290,11 @@ where
             Ok(Err(error)) => eprintln!("failed to update last_access_at: {}", error),
             Err(error) => eprintln!("failed to execute last_access_at task: {}", error),
         }
+    }
+
+    // 成り代わりで Authorization ヘッダを差し替える前に、本人のトークンを残しておく
+    if let Some(access_token) = access_token.clone() {
+        request.extensions_mut().insert(RequesterAccessToken(access_token));
     }
 
     // 管理者による成り代わり: Authorization ヘッダを成り代わり先ユーザーのトークンに差し替える
@@ -449,6 +472,10 @@ where
         .route(
             "/games/{game_uuid}/orders",
             get(get_games_orders::<U, G, D>).put(put_games_orders::<U, G, D>),
+        )
+        .route(
+            "/games/{game_uuid}/order-submissions",
+            get(get_games_order_submissions::<U, G, D>),
         )
         .route("/games/{game_uuid}/logs/{season}", get(get_games_logs::<U, G, D>))
         .route("/games/{game_uuid}/result/{season}", get(get_games_result::<U, G, D>))

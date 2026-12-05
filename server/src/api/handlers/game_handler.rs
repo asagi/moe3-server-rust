@@ -6912,8 +6912,13 @@ mod tests {
     // 命令取得・確定（GET / PUT /games/:game_uuid/orders）と盤面の国ごとの状況
     // ============================================================================
 
+    use crate::api::handlers::order_handler::OrderSubmissionsError;
+    use crate::api::handlers::order_handler::handle_get_order_submissions;
     use crate::api::handlers::order_handler::handle_get_orders;
     use crate::api::handlers::order_handler::handle_put_orders;
+    use crate::api::handlers::order_handler::requester_access_token;
+    use crate::repositories::OrderSubmissionRecord;
+    use crate::repositories::SqliteOrderSubmissionRepository;
     use crate::services::GetOrdersCommand;
     use crate::services::OrderSpec;
     use crate::services::OrdersError;
@@ -6938,6 +6943,7 @@ mod tests {
         service: GameService<InMemoryUserRepository, InMemoryGameRepository>,
         game_repository: InMemoryGameRepository,
         user_repository: InMemoryUserRepository,
+        order_submissions: SqliteOrderSubmissionRepository,
         game_uuid: uuid::Uuid,
     }
 
@@ -6971,6 +6977,7 @@ mod tests {
             service: GameService::new(user_repository.clone(), game_repository.clone()),
             game_repository,
             user_repository,
+            order_submissions: SqliteOrderSubmissionRepository::new_in_memory().expect("order submissions"),
             game_uuid,
         }
     }
@@ -7028,8 +7035,21 @@ mod tests {
         phase_kind: &str,
         orders: Vec<OrderSpec>,
     ) -> Result<crate::api::handlers::order_handler::OrdersResponse, OrdersError> {
+        put_orders_by(fixture, token, Some(token), season, phase_kind, orders)
+    }
+
+    /// 本人のトークン（`requester_token`）を指定して命令を確定する（成り代わりの確認用）
+    fn put_orders_by(
+        fixture: &OrdersFixture,
+        token: &str,
+        requester_token: Option<&str>,
+        season: &str,
+        phase_kind: &str,
+        orders: Vec<OrderSpec>,
+    ) -> Result<crate::api::handlers::order_handler::OrdersResponse, OrdersError> {
         handle_put_orders(
             &fixture.service,
+            &fixture.order_submissions,
             SubmitOrdersCommand {
                 access_token: token.to_string(),
                 game_uuid: fixture.game_uuid,
@@ -7037,7 +7057,269 @@ mod tests {
                 phase_kind: phase_kind.to_string(),
                 orders,
             },
+            requester_token,
         )
+    }
+
+    fn order_submissions_of(fixture: &OrdersFixture) -> Vec<OrderSubmissionRecord> {
+        fixture
+            .order_submissions
+            .find_by_game(fixture.game_uuid, None)
+            .expect("find order submissions")
+    }
+
+    fn user_uuid_of(fixture: &OrdersFixture, token: &str) -> uuid::Uuid {
+        fixture
+            .user_repository
+            .find_by_access_token(token)
+            .expect("find user")
+            .expect("user exists")
+            .uuid
+    }
+
+    #[test]
+    fn put_orders_records_successful_submission() {
+        let fixture = orders_fixture(orders_main_phase());
+
+        let mut bre = spec("f", "f", "bre", "move");
+        bre.dest = Some("eng".to_string());
+        put_orders_as(&fixture, "token-france", "1901s", "main", vec![bre]).expect("should succeed");
+
+        let records = order_submissions_of(&fixture);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.user_uuid, user_uuid_of(&fixture, "token-france"));
+        assert_eq!(record.actor_user_uuid, None);
+        assert_eq!(record.power.as_deref(), Some("f"));
+        assert_eq!(record.season, "1901s");
+        assert_eq!(record.phase_kind, "main");
+        assert_eq!(record.status, 200);
+        assert_eq!(record.error_code, None);
+        let orders: serde_json::Value = serde_json::from_str(&record.orders_json).expect("orders json");
+        assert_eq!(
+            orders,
+            serde_json::json!([
+                { "unit_power": "f", "unit_kind": "f", "location": "bre", "order_kind": "move", "dest": "eng" }
+            ])
+        );
+    }
+
+    #[test]
+    fn put_orders_records_failed_submissions_without_changing_orders() {
+        let fixture = orders_fixture(orders_main_phase());
+
+        // 候補にない命令（400）
+        let mut par = spec("f", "a", "par", "move");
+        par.dest = Some("mun".to_string());
+        put_orders_as(&fixture, "token-france", "1901s", "main", vec![par]).expect_err("should fail");
+        // フェイズ違い（409）
+        put_orders_as(&fixture, "token-france", "1901s", "retreat", vec![]).expect_err("should fail");
+        // 参加者でない（403）
+        put_orders_as(&fixture, "token-outsider", "1901s", "main", vec![]).expect_err("should fail");
+
+        assert!(fixture.game_repository.last_updated().is_none());
+        let records = order_submissions_of(&fixture);
+        let summary: Vec<(u16, Option<&str>, Option<&str>, &str)> = records
+            .iter()
+            .map(|r| (r.status, r.error_code.as_deref(), r.power.as_deref(), r.phase_kind.as_str()))
+            .collect();
+        // 新しい順
+        assert_eq!(
+            summary,
+            vec![
+                (403, Some("forbidden"), None, "main"),
+                (409, Some("phase_conflict"), Some("f"), "retreat"),
+                (400, Some("invalid_order"), Some("f"), "main"),
+            ]
+        );
+        assert_eq!(records[0].user_uuid, user_uuid_of(&fixture, "token-outsider"));
+        assert!(records[2].orders_json.contains("\"mun\""));
+    }
+
+    #[test]
+    fn put_orders_does_not_record_unauthorized_request() {
+        let fixture = orders_fixture(orders_main_phase());
+
+        put_orders_as(&fixture, "", "1901s", "main", vec![]).expect_err("should fail");
+        put_orders_as(&fixture, "token-unknown", "1901s", "main", vec![]).expect_err("should fail");
+
+        assert!(order_submissions_of(&fixture).is_empty());
+    }
+
+    #[test]
+    fn put_orders_records_impersonating_admin_as_actor() {
+        let fixture = orders_fixture(orders_main_phase());
+
+        // ミドルウェアは Authorization ヘッダを切り替え先のトークンに差し替え、本人のトークンを残す
+        let token =
+            crate::api::router::resolve_impersonated_access_token(&fixture.user_repository, "token-admin", Some("england"))
+                .expect("should resolve")
+                .expect("admin can impersonate");
+        put_orders_by(&fixture, &token, Some("token-admin"), "1901s", "main", vec![]).expect("should succeed");
+
+        let records = order_submissions_of(&fixture);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].user_uuid, user_uuid_of(&fixture, "token-england"));
+        assert_eq!(records[0].actor_user_uuid, Some(user_uuid_of(&fixture, "token-admin")));
+        assert_eq!(records[0].power.as_deref(), Some("e"));
+    }
+
+    #[test]
+    fn put_orders_twice_records_two_submissions() {
+        let fixture = orders_fixture(orders_main_phase());
+
+        let mut bre = spec("f", "f", "bre", "move");
+        bre.dest = Some("eng".to_string());
+        put_orders_as(&fixture, "token-france", "1901s", "main", vec![bre]).expect("should succeed");
+        put_orders_as(&fixture, "token-france", "1901s", "main", vec![]).expect("should succeed");
+
+        let records = order_submissions_of(&fixture);
+        assert_eq!(records.len(), 2);
+        assert!(records[0].id > records[1].id);
+        assert_eq!(records[0].orders_json, "[]");
+        assert!(records[1].orders_json.contains("\"eng\""));
+    }
+
+    fn get_order_submissions_as(
+        fixture: &OrdersFixture,
+        token: &str,
+        season: Option<&str>,
+    ) -> Result<crate::api::handlers::order_handler::OrderSubmissionsResponse, OrderSubmissionsError> {
+        handle_get_order_submissions(&fixture.service, &fixture.order_submissions, token, fixture.game_uuid, season)
+    }
+
+    #[test]
+    fn get_order_submissions_returns_newest_first_for_admin() {
+        let fixture = orders_fixture(orders_main_phase());
+        let mut bre = spec("f", "f", "bre", "move");
+        bre.dest = Some("eng".to_string());
+        bre.via_convoy = Some(false);
+        put_orders_as(&fixture, "token-france", "1901s", "main", vec![bre]).expect("should succeed");
+        let token =
+            crate::api::router::resolve_impersonated_access_token(&fixture.user_repository, "token-admin", Some("england"))
+                .expect("should resolve")
+                .expect("admin can impersonate");
+        put_orders_by(&fixture, &token, Some("token-admin"), "1901s", "retreat", vec![]).expect_err("should fail");
+
+        let response = get_order_submissions_as(&fixture, "token-admin", None).expect("should succeed");
+
+        assert_eq!(response.submissions.len(), 2);
+        let latest = &response.submissions[0];
+        assert_eq!(latest.user.username, "england");
+        assert_eq!(latest.actor.as_ref().map(|a| a.username.as_str()), Some("admin"));
+        assert_eq!(latest.power.as_deref(), Some("e"));
+        assert_eq!(latest.status, 409);
+        assert_eq!(latest.error_code.as_deref(), Some("phase_conflict"));
+        assert_eq!(latest.orders, Some(vec![]));
+        let first = &response.submissions[1];
+        assert!(first.id < latest.id);
+        assert_eq!(first.user.username, "france");
+        assert!(first.actor.is_none());
+        assert_eq!(first.status, 200);
+
+        let json = serde_json::to_value(&response).expect("serialize");
+        assert_eq!(
+            json["submissions"][1]["orders"],
+            serde_json::json!([
+                { "unit_power": "f", "unit_kind": "f", "location": "bre", "order_kind": "move", "dest": "eng", "via_convoy": false }
+            ])
+        );
+        assert!(json["submissions"][1]["actor"].is_null());
+        assert!(json["submissions"][1]["error_code"].is_null());
+        assert!(json["submissions"][1]["user"].get("discord_user_id").is_none());
+        // 受けた時刻は JST の "YYYY-MM-DD HH:mm:ss"
+        let created_at = json["submissions"][1]["created_at"].as_str().expect("created_at");
+        let parsed = chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%d %H:%M:%S").expect("format");
+        let now_jst = (Utc::now() + chrono::Duration::hours(9)).naive_utc();
+        assert!((now_jst - parsed).num_seconds().abs() < 60);
+    }
+
+    #[test]
+    fn get_order_submissions_rejects_non_admin() {
+        let fixture = orders_fixture(orders_main_phase());
+        put_orders_as(&fixture, "token-france", "1901s", "main", vec![]).expect("should succeed");
+
+        // 卓主（フランス）・参加者（イギリス）・部外者でも管理者でなければ 403
+        for token in ["token-france", "token-england", "token-outsider"] {
+            let error = get_order_submissions_as(&fixture, token, None).expect_err("should fail");
+            assert_eq!(error, OrderSubmissionsError::Forbidden);
+        }
+        let error = get_order_submissions_as(&fixture, "", None).expect_err("should fail");
+        assert_eq!(error, OrderSubmissionsError::Unauthorized);
+    }
+
+    #[test]
+    fn get_order_submissions_rejects_unknown_game() {
+        let fixture = orders_fixture(orders_main_phase());
+        let error = handle_get_order_submissions(
+            &fixture.service,
+            &fixture.order_submissions,
+            "token-admin",
+            uuid::Uuid::now_v7(),
+            None,
+        )
+        .expect_err("should fail");
+        assert_eq!(error, OrderSubmissionsError::NotFound);
+    }
+
+    #[test]
+    fn get_order_submissions_filters_by_season() {
+        let fixture = orders_fixture(orders_main_phase());
+        put_orders_as(&fixture, "token-france", "1901s", "main", vec![]).expect("should succeed");
+        put_orders_as(&fixture, "token-france", "1901f", "main", vec![]).expect_err("should fail");
+
+        let response = get_order_submissions_as(&fixture, "token-admin", Some("1901s")).expect("should succeed");
+        assert_eq!(response.submissions.len(), 1);
+        assert_eq!(response.submissions[0].season, "1901s");
+
+        let response = get_order_submissions_as(&fixture, "token-admin", Some("1901f")).expect("should succeed");
+        assert_eq!(response.submissions.len(), 1);
+        assert_eq!(response.submissions[0].season, "1901f");
+
+        let response = get_order_submissions_as(&fixture, "token-admin", Some("1902s")).expect("should succeed");
+        assert!(response.submissions.is_empty());
+    }
+
+    #[test]
+    fn get_order_submissions_judges_by_requester_while_impersonating() {
+        let fixture = orders_fixture(orders_main_phase());
+        put_orders_as(&fixture, "token-france", "1901s", "main", vec![]).expect("should succeed");
+
+        // X-Impersonate-User-Name 付きでは、ミドルウェアが Authorization ヘッダを切り替え先のトークンに差し替え、
+        // 本人のトークンをリクエストの拡張に残す
+        let impersonated =
+            crate::api::router::resolve_impersonated_access_token(&fixture.user_repository, "token-admin", Some("england"))
+                .expect("should resolve")
+                .expect("admin can impersonate");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            axum::http::HeaderValue::from_str(&format!("Bearer {}", impersonated)).expect("header"),
+        );
+        let token = requester_access_token(&headers, Some(crate::api::RequesterAccessToken("token-admin".to_string())));
+        assert_eq!(token, "token-admin");
+
+        let response = get_order_submissions_as(&fixture, &token, None).expect("should succeed");
+        assert_eq!(response.submissions.len(), 1);
+
+        // 切り替え先（イギリス）のトークンで判定すると 403 になる
+        let error = get_order_submissions_as(&fixture, &impersonated, None).expect_err("should fail");
+        assert_eq!(error, OrderSubmissionsError::Forbidden);
+
+        // 拡張が無ければ Authorization ヘッダのトークンを使う
+        assert_eq!(requester_access_token(&headers, None), impersonated);
+    }
+
+    #[test]
+    fn get_order_submissions_works_after_game_ends() {
+        let fixture = orders_fixture(orders_main_phase());
+        put_orders_as(&fixture, "token-france", "1901s", "main", vec![]).expect("should succeed");
+        let mut game = fixture.service.get_game(fixture.game_uuid).expect("game");
+        game.status = GameStatus::Aborted;
+        fixture.game_repository.update(&game).expect("update game");
+
+        let response = get_order_submissions_as(&fixture, "token-admin", None).expect("should succeed");
+        assert_eq!(response.submissions.len(), 1);
     }
 
     #[test]

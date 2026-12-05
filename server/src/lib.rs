@@ -46,6 +46,7 @@ pub(crate) use repositories::NewUser;
 pub(crate) use repositories::RepositoryError;
 pub(crate) use repositories::SqliteGameRepository;
 pub(crate) use repositories::SqliteMessageRepository;
+pub(crate) use repositories::SqliteOrderSubmissionRepository;
 pub(crate) use repositories::SqliteUserRepository;
 pub(crate) use repositories::UserProfileUpdate;
 pub(crate) use repositories::UserRecord;

@@ -15,6 +15,7 @@ use super::Power;
 use super::Province;
 use super::RepositoryError;
 use super::Unit;
+use super::UserRecord;
 use super::UserRepository;
 use crate::domain::AdjustmentOptions;
 use crate::domain::MainUnitOptions;
@@ -61,6 +62,26 @@ pub(crate) struct OrderSpec {
     pub target_location: Option<String>,
     pub target_dest: Option<String>,
     pub via_convoy: Option<bool>,
+}
+
+///
+/// 命令を確定しようとしたユーザーの構造体
+///
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OrderSubmitter {
+    pub user_uuid: Uuid,
+    /// 担当国（卓が無い・参加者でない・担当国がない場合は `None`）
+    pub power: Option<Power>,
+}
+
+///
+/// 命令の確定の結果の構造体
+///
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SubmitOrdersOutcome {
+    /// 確定しようとしたユーザー（認証に失敗した場合は `None`）
+    pub submitter: Option<OrderSubmitter>,
+    pub result: Result<OrdersView, OrdersError>,
 }
 
 ///
@@ -119,8 +140,28 @@ where
     ///
     /// 担当国の命令を丸ごと置き換えて確定する
     ///
-    pub(crate) fn submit_orders(&self, command: SubmitOrdersCommand) -> Result<OrdersView, OrdersError> {
-        let (mut game, power) = self.load_game_for_orders(&command.access_token, command.game_uuid)?;
+    /// 結果に加えて、確定しようとしたユーザーと担当国（分かった範囲）を返す（命令の確定の履歴に残すため）。
+    ///
+    pub(crate) fn submit_orders(&self, command: SubmitOrdersCommand) -> SubmitOrdersOutcome {
+        let mut submitter = None;
+        let result = self.submit_orders_inner(command, &mut submitter);
+        SubmitOrdersOutcome { submitter, result }
+    }
+
+    /// 命令を確定する（確定しようとしたユーザーと担当国が分かった時点で `submitter` に入れる）
+    fn submit_orders_inner(
+        &self,
+        command: SubmitOrdersCommand,
+        submitter: &mut Option<OrderSubmitter>,
+    ) -> Result<OrdersView, OrdersError> {
+        let user = self.authenticate_for_orders(&command.access_token)?;
+        let submitter = submitter.insert(OrderSubmitter {
+            user_uuid: user.uuid,
+            power: None,
+        });
+        let mut game = self.find_game_for_orders(command.game_uuid)?;
+        submitter.power = assigned_power(&game, user.uuid);
+        let power = submitter.power.ok_or_else(not_a_player_error)?;
 
         let latest = game
             .phases
@@ -211,32 +252,42 @@ where
 
     /// 認証し、卓とリクエスト者の担当国を取得する
     fn load_game_for_orders(&self, access_token: &str, game_uuid: Uuid) -> Result<(Game, Power), OrdersError> {
+        let user = self.authenticate_for_orders(access_token)?;
+        let game = self.find_game_for_orders(game_uuid)?;
+        let power = assigned_power(&game, user.uuid).ok_or_else(not_a_player_error)?;
+        Ok((game, power))
+    }
+
+    /// アクセストークンからリクエスト者を取得する
+    fn authenticate_for_orders(&self, access_token: &str) -> Result<UserRecord, OrdersError> {
         let access_token = access_token.trim();
         if access_token.is_empty() {
             return Err(OrdersError::Unauthorized);
         }
 
-        let user = self
-            .user_repository
+        self.user_repository
             .find_by_access_token(access_token)
             .map_err(OrdersError::Repository)?
-            .ok_or(OrdersError::Unauthorized)?;
+            .ok_or(OrdersError::Unauthorized)
+    }
 
-        let game = self
-            .game_repository
+    /// 卓を取得する
+    fn find_game_for_orders(&self, game_uuid: Uuid) -> Result<Game, OrdersError> {
+        self.game_repository
             .find_by_uuid(game_uuid)
             .map_err(OrdersError::Repository)?
-            .ok_or(OrdersError::NotFound)?;
-
-        let power = game
-            .players
-            .iter()
-            .find(|p| p.user_uuid == user.uuid)
-            .and_then(|p| p.power)
-            .ok_or_else(|| OrdersError::Forbidden("user is not a player with an assigned power".to_string()))?;
-
-        Ok((game, power))
+            .ok_or(OrdersError::NotFound)
     }
+}
+
+/// ユーザーの担当国を返す（参加者でない・担当国がない場合は `None`）
+fn assigned_power(game: &Game, user_uuid: Uuid) -> Option<Power> {
+    game.players.iter().find(|p| p.user_uuid == user_uuid).and_then(|p| p.power)
+}
+
+/// 参加者でない・担当国がない場合のエラーを返す
+fn not_a_player_error() -> OrdersError {
+    OrdersError::Forbidden("user is not a player with an assigned power".to_string())
 }
 
 /// フェイズ種別の文字列を返す

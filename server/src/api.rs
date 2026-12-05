@@ -91,6 +91,7 @@ pub(crate) use responses::SetTerritoryResponse;
 pub(crate) use responses::SetUnitResponse;
 pub(crate) use responses::UnitResponseBody;
 pub(crate) use router::AppState;
+pub(crate) use router::RequesterAccessToken;
 
 // ============================================================================
 // re-exports
@@ -138,6 +139,7 @@ pub(crate) use super::SetUnitCommand;
 pub(crate) use super::SetUnitError;
 pub(crate) use super::SqliteGameRepository;
 pub(crate) use super::SqliteMessageRepository;
+pub(crate) use super::SqliteOrderSubmissionRepository;
 pub(crate) use super::SqliteUserRepository;
 pub(crate) use super::UnitSpec;
 pub(crate) use super::User;
