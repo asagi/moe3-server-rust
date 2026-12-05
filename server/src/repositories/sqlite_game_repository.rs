@@ -1538,10 +1538,10 @@ impl GameRepository for SqliteGameRepository {
                 ON lp.game_uuid = g.uuid
                 AND lp.phase_index = (SELECT MAX(phase_index) FROM game_phases WHERE game_uuid = g.uuid)
             {}
-            ORDER BY g.created_at DESC, g.uuid ASC
+            ORDER BY {}
             LIMIT ?1 OFFSET ?2
             "#,
-            where_clause
+            where_clause, GAME_SUMMARY_ORDER
         );
         let summaries = Self::load_game_summaries(&connection, &sql, rusqlite::params![per_page as i64, offset])?;
 
@@ -1607,16 +1607,25 @@ impl GameRepository for SqliteGameRepository {
                 SELECT 1 FROM game_players WHERE game_uuid = g.uuid AND user_uuid = ?1
             )
             {}
-            ORDER BY g.created_at DESC, g.uuid ASC
+            ORDER BY {}
             LIMIT ?2 OFFSET ?3
             "#,
-            status_clause
+            status_clause, GAME_SUMMARY_ORDER
         );
         let summaries = Self::load_game_summaries(&connection, &sql, params![user_uuid_str, per_page as i64, offset])?;
 
         Ok((summaries, total))
     }
 }
+
+///
+/// 卓一覧の並び順（`games` テーブルの別名 `g` 前提）
+///
+/// 卓番号のない卓（未成立）を作成日時の新しい順で先に並べ、
+/// その後に卓番号のある卓（成立済み）を卓番号の降順で並べる。
+/// 卓番号は 7 人そろった時点で振られるため、作成順と卓番号順は一致しない。
+///
+const GAME_SUMMARY_ORDER: &str = "g.game_number IS NOT NULL, g.game_number DESC, g.created_at DESC, g.uuid ASC";
 
 ///
 /// ステータスフィルタに対応する SQL 条件式（`games` テーブルの別名 `g` 前提）を返す
@@ -2475,6 +2484,95 @@ mod transaction_tests {
         assert_eq!(total, 1);
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].uuid, aborted.uuid);
+    }
+
+    /// 卓番号と作成日時を指定して卓を登録する（並び順テスト用）
+    fn insert_game_for_order(
+        repository: &SqliteGameRepository,
+        owner: uuid::Uuid,
+        status: GameStatus,
+        game_number: Option<i32>,
+        created_at: &str,
+    ) -> uuid::Uuid {
+        let mut game = sample_game(uuid::Uuid::now_v7(), owner, status);
+        game.game_number = game_number;
+        let game_uuid = game.uuid;
+        repository.insert(NewGame { game }).expect("insert");
+        repository
+            .connection
+            .lock()
+            .expect("lock")
+            .execute(
+                "UPDATE games SET created_at = ?1 WHERE uuid = ?2",
+                params![created_at, game_uuid.to_string()],
+            )
+            .expect("update created_at");
+        game_uuid
+    }
+
+    /// 作成順 1 → 3 → 2 の成立卓と、未成立卓 2 つを登録し、期待する並び順の UUID を返す
+    fn insert_games_for_order(repository: &SqliteGameRepository, owner: uuid::Uuid, status: GameStatus) -> Vec<uuid::Uuid> {
+        let number1 = insert_game_for_order(repository, owner, status, Some(1), "2026-12-01T00:00:00+00:00");
+        let number3 = insert_game_for_order(repository, owner, status, Some(3), "2026-12-02T00:00:00+00:00");
+        let number2 = insert_game_for_order(repository, owner, status, Some(2), "2026-12-03T00:00:00+00:00");
+        let unnumbered_old = insert_game_for_order(repository, owner, status, None, "2026-11-30T00:00:00+00:00");
+        let unnumbered_new = insert_game_for_order(repository, owner, status, None, "2026-12-04T00:00:00+00:00");
+        vec![unnumbered_new, unnumbered_old, number3, number2, number1]
+    }
+
+    #[test]
+    fn find_paginated_by_status_orders_unnumbered_first_then_by_game_number_desc() {
+        for (status, filter) in [
+            (GameStatus::InProgress, GameStatusFilter::Active),
+            (GameStatus::Closed, GameStatusFilter::Closed),
+            (GameStatus::Aborted, GameStatusFilter::Aborted),
+        ] {
+            let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+            let owner = uuid::Uuid::now_v7();
+            let expected = insert_games_for_order(&repository, owner, status);
+
+            let (summaries, _) = repository.find_paginated_by_status(filter, 1, 20).expect("should succeed");
+            let actual: Vec<_> = summaries.iter().map(|s| s.uuid).collect();
+            assert_eq!(actual, expected, "{:?}", filter);
+        }
+    }
+
+    #[test]
+    fn find_paginated_by_status_keeps_order_across_pages() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+        let owner = uuid::Uuid::now_v7();
+        let expected = insert_games_for_order(&repository, owner, GameStatus::InProgress);
+
+        let (page1, _) = repository
+            .find_paginated_by_status(GameStatusFilter::Active, 1, 3)
+            .expect("page 1");
+        let (page2, _) = repository
+            .find_paginated_by_status(GameStatusFilter::Active, 2, 3)
+            .expect("page 2");
+        let actual: Vec<_> = page1.iter().chain(page2.iter()).map(|s| s.uuid).collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn find_paginated_by_user_uuid_orders_unnumbered_first_then_by_game_number_desc() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+        let owner = uuid::Uuid::now_v7();
+        let expected = insert_games_for_order(&repository, owner, GameStatus::InProgress);
+        insert_game_for_order(
+            &repository,
+            uuid::Uuid::now_v7(),
+            GameStatus::InProgress,
+            Some(4),
+            "2026-12-05T00:00:00+00:00",
+        );
+
+        let (all, _) = repository.find_paginated_by_user_uuid(owner, None, 1, 20).expect("all");
+        assert_eq!(all.iter().map(|s| s.uuid).collect::<Vec<_>>(), expected);
+
+        let (active, _) = repository
+            .find_paginated_by_user_uuid(owner, Some(GameStatusFilter::Active), 1, 20)
+            .expect("active");
+        assert_eq!(active.iter().map(|s| s.uuid).collect::<Vec<_>>(), expected);
     }
 
     #[test]
