@@ -2,3 +2,5 @@
 cov = "llvm-cov --lcov --output-path target/lcov.info"
 cov-summary = "llvm-cov --summary-only"
 cov-html = "llvm-cov --html"
+release = "build -p server --release"
+start = "run -p server --release"
