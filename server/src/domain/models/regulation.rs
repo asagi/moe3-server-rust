@@ -3,6 +3,8 @@
 // ============================================================================
 
 use chrono::NaiveDate;
+use chrono::NaiveTime;
+use chrono::Timelike;
 use std::fmt;
 
 // ============================================================================
@@ -18,7 +20,13 @@ pub(crate) struct Regulation {
     pub(crate) progress_mode: ProgressMode,
     pub(crate) duration_type: DurationType,
     pub(crate) start_date: NaiveDate,
+    /// 開始時の更新時刻（JST、0〜23 時）。開始日時（`start_at`）の組み立てに使い、進行中は変えない
     pub(crate) first_period_hour: u8,
+    /// 毎日の更新時刻（JST の時:分）。通常・定時進行の卓のメインフェイズの期限の計算に使う
+    ///
+    /// 作成時と開始日時の変更時は `first_period_hour` 時 0 分になり、
+    /// 進行中に卓主が次回更新時刻を変えるとその時:分に変わる。
+    pub(crate) daily_update_time: NaiveTime,
 }
 
 /// 卓レギュレーションの構造体の実装
@@ -40,7 +48,27 @@ impl Regulation {
             duration_type,
             start_date,
             first_period_hour,
+            daily_update_time: NaiveTime::from_hms_opt(u32::from(first_period_hour), 0, 0)
+                .expect("first_period_hour is validated above"),
         })
+    }
+
+    ///
+    /// 毎日の更新時刻を、0 時からの経過分で返す（保存用）
+    ///
+    pub(crate) fn daily_update_minutes(&self) -> u16 {
+        u16::try_from(self.daily_update_time.hour() * 60 + self.daily_update_time.minute())
+            .expect("minutes of a day should fit in u16")
+    }
+
+    ///
+    /// 毎日の更新時刻を、0 時からの経過分で設定する（保存値の復元用）
+    ///
+    pub(crate) fn with_daily_update_minutes(mut self, minutes: u16) -> Result<Self, RegulationError> {
+        let time = NaiveTime::from_hms_opt(u32::from(minutes / 60), u32::from(minutes % 60), 0)
+            .ok_or(RegulationError::DailyUpdateMinutesOutOfRange(minutes))?;
+        self.daily_update_time = time;
+        Ok(self)
     }
 }
 
@@ -165,6 +193,7 @@ impl TryFrom<i32> for DurationType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegulationError {
     FirstPeriodHourOutOfRange(u8),
+    DailyUpdateMinutesOutOfRange(u16),
     UnknownFaceType(i32),
     UnknownProgressMode(i32),
     UnknownDurationType(i32),
@@ -175,6 +204,7 @@ impl fmt::Display for RegulationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RegulationError::FirstPeriodHourOutOfRange(v) => write!(f, "invalid first_period_hour: {}", v),
+            RegulationError::DailyUpdateMinutesOutOfRange(v) => write!(f, "invalid daily_update_minutes: {}", v),
             RegulationError::UnknownFaceType(v) => write!(f, "invalid FaceType value: {}", v),
             RegulationError::UnknownProgressMode(v) => write!(f, "invalid ProgressMode value: {}", v),
             RegulationError::UnknownDurationType(v) => write!(f, "invalid DurationType value: {}", v),
@@ -273,6 +303,45 @@ mod tests {
                 24,
             ),
             Err(RegulationError::FirstPeriodHourOutOfRange(24)),
+        );
+    }
+
+    #[test]
+    fn regulation_new_sets_daily_update_time_to_first_period_hour_on_the_hour() {
+        let regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            valid_date(),
+            21,
+        )
+        .expect("valid regulation");
+
+        assert_eq!(regulation.daily_update_time, NaiveTime::from_hms_opt(21, 0, 0).unwrap());
+        assert_eq!(regulation.daily_update_minutes(), 21 * 60);
+    }
+
+    #[test]
+    fn with_daily_update_minutes_keeps_first_period_hour_and_rejects_out_of_range() {
+        let regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            valid_date(),
+            0,
+        )
+        .expect("valid regulation");
+
+        let changed = regulation
+            .with_daily_update_minutes(21 * 60 + 30)
+            .expect("21:30 should be valid");
+        assert_eq!(changed.first_period_hour, 0);
+        assert_eq!(changed.daily_update_time, NaiveTime::from_hms_opt(21, 30, 0).unwrap());
+        assert_eq!(changed.daily_update_minutes(), 21 * 60 + 30);
+
+        assert_eq!(
+            regulation.with_daily_update_minutes(24 * 60),
+            Err(RegulationError::DailyUpdateMinutesOutOfRange(24 * 60)),
         );
     }
 }

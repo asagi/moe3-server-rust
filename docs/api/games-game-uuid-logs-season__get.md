@@ -175,6 +175,9 @@
   - `next_update_at`: 開始したメインフェイズの更新期限（JST、`"YYYY-MM-DD HH:mm"`）。メインフェイズが始まった時点の値で、合意進行の卓でも入る。本文には含まれない。
     - 卓主が後から延長しても書き換えない（延長の経緯は `next_update_at_changed` で分かる）。
     - 記録するようになる前のメッセージには無い（キー自体を含めない）。本文から逆算しても正確な値が分からないため、埋めない。
+- `next_update_at_changed` の `params`（卓主が次回更新時刻を変えたとき）:
+  - `next_update_at`: 変更後の次回更新時刻（JST、`"YYYY-MM-DD HH:mm"`）。
+  - `daily_update_time`: 変更後の毎日の更新時刻（JST、`"HH:mm"`）。通常・定時進行の卓のメインフェイズで、時:分が今の毎日の更新時刻から変わったときだけ入る。それ以外（日付だけの変更・短期の卓・合意進行の卓・感想戦）と、入れるようになる前のメッセージでは、キー自体を含めない。
 - `start_changed` の `params`（開戦前夜に卓主が開始日と更新時刻を変えたとき）:
   - `start_at`: 変更後の開始日時（JST、`"YYYY-MM-DD HH:mm"`）。次回更新時刻と同じ。
   - `first_period_hour`: 変更後の毎日の更新時刻（JST、`0`〜`23` の時）。
@@ -204,6 +207,7 @@
 | `progress_consensus_rescinded` | `{ "power": "f" }`                                                      | `France が即時進行への合意を撤回しました。`                                |
 | `progress_consensus_reached`   | `{}`                                                                    | `全ての生存国の合意を確認しました。メインフェイズをただちに終了します。`   |
 | `next_update_at_changed`       | `{ "next_update_at": "2026-11-27 21:00" }`（JST、`"YYYY-MM-DD HH:mm"`） | `次回更新時刻が 2026-11-27 21:00 に変更されました。`                       |
+| `next_update_at_changed`       | `{ "next_update_at": "2026-11-28 21:30", "daily_update_time": "21:30" }`（毎日の更新時刻も変わったとき） | `次回更新時刻が 2026-11-28 21:30 に変更されました（毎日の更新時刻も 21:30 になります）。` |
 | `start_changed`                | `{ "start_at": "2026-12-06 21:00", "first_period_hour": 21 }`（下記）   | `開始日時が 2026-12-06 21:00 に変更されました（毎日の更新時刻は 21 時）。` |
 | `power_returned`               | `{ "power": "i" }`                                                      | `Italy が無政府状態から復帰しました。`                                     |
 

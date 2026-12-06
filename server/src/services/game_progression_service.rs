@@ -1051,6 +1051,77 @@ mod tests {
         );
     }
 
+    /// 開始時の更新時刻が 0 時で、毎日の更新時刻が 21:30 に変わった通常・定時進行の卓を、指定したフェイズで作る
+    ///
+    /// 期限は前日の 21:30 JST（12:30 UTC）。前日の日付（UTC）を一緒に返す。
+    fn carried_daily_update_time_game(kinds: &[&str]) -> (Game, chrono::NaiveDate) {
+        let mut regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            chrono::NaiveDate::from_ymd_opt(2026, 4, 19).expect("valid date"),
+            0,
+        )
+        .expect("valid regulation");
+        regulation.daily_update_time = chrono::NaiveTime::from_hms_opt(21, 30, 0).expect("valid time");
+        let past_date = (chrono::Utc::now().naive_utc() - chrono::Duration::days(1)).date();
+        let past = past_date.and_hms_opt(12, 30, 0).expect("valid datetime");
+        let mut game = sample_full_game_with_regulation(Some(past), regulation);
+
+        let ready = Phase::new_ready();
+        let mut phases = vec![ready.clone()];
+        for kind in kinds {
+            let last = phases.last().expect("phase should exist");
+            let mut phase = match *kind {
+                "spring_main" => Phase::new_spring_main(last.year, last.index),
+                "spring_retreat" => Phase::new_spring_retreat(last.year, last.index),
+                _ => unreachable!("unsupported phase kind"),
+            };
+            phase.units = ready.units.clone();
+            phase.territories = ready.territories.clone();
+            phases.push(phase);
+        }
+        game.phases = phases;
+        game.status = GameStatus::InProgress;
+        (game, past_date)
+    }
+
+    #[test]
+    fn progress_games_uses_carried_daily_update_time_for_next_main_phase() {
+        // 春メイン・春撤退のどちらから進んでも、秋メインの期限は翌日の 21:30 JST（12:30 UTC）
+        for kinds in [&["spring_main"][..], &["spring_main", "spring_retreat"][..]] {
+            let (game, past_date) = carried_daily_update_time_game(kinds);
+            let users = InMemoryUserRepository::new(users_for_full_game(&game, chrono::Utc::now()));
+            let repository = InMemoryGameRepository::new(vec![game]);
+            let service = GameProgressionService::new(users, repository.clone());
+
+            service.progress_games().expect("progress should succeed");
+
+            let updated = repository.updated_first().expect("updated game should exist");
+            assert!(
+                matches!(
+                    updated.phases.last().expect("phase should exist").kind,
+                    crate::domain::PhaseKind::FallMain(_)
+                ),
+                "{:?}",
+                kinds
+            );
+            assert_eq!(
+                updated.next_update_at,
+                Some(
+                    past_date
+                        .succ_opt()
+                        .expect("next day should exist")
+                        .and_hms_opt(12, 30, 0)
+                        .expect("valid datetime")
+                ),
+                "{:?}",
+                kinds
+            );
+            assert_eq!(updated.regulation.first_period_hour, 0);
+        }
+    }
+
     #[test]
     fn progress_games_skips_retreat_wait_for_idle_power() {
         let past_date = (chrono::Utc::now().naive_utc() - chrono::Duration::days(1)).date();
