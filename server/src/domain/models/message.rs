@@ -167,7 +167,10 @@ pub(crate) enum SystemNoticeCatalog {
     },
     ProgressConsensusReached,
     NextUpdateAtChanged {
+        // 変更後の次回更新時刻（JST の "YYYY-MM-DD HH:mm"）
         next_update_at: String,
+        // 毎日の更新時刻が変わったときだけ、変更後の毎日の更新時刻（JST の "HH:mm"）
+        daily_update_time: Option<String>,
     },
     StartChanged {
         // 変更後の開始日時（JST の "YYYY-MM-DD HH:mm"）。次回更新時刻と同じ
@@ -270,8 +273,21 @@ impl fmt::Display for SystemNoticeCatalog {
             Self::ProgressConsensusReached => {
                 write!(f, "全ての生存国の合意を確認しました。メインフェイズをただちに終了します。")
             }
-            Self::NextUpdateAtChanged { next_update_at } => {
+            Self::NextUpdateAtChanged {
+                next_update_at,
+                daily_update_time: None,
+            } => {
                 write!(f, "次回更新時刻が {} に変更されました。", next_update_at)
+            }
+            Self::NextUpdateAtChanged {
+                next_update_at,
+                daily_update_time: Some(daily_update_time),
+            } => {
+                write!(
+                    f,
+                    "次回更新時刻が {} に変更されました（毎日の更新時刻も {} になります）。",
+                    next_update_at, daily_update_time
+                )
             }
             Self::StartChanged {
                 start_at,
@@ -369,7 +385,14 @@ impl SystemNoticeCatalog {
                 "province": province.code_with_coast(),
                 "old_power": old_power.symbol(),
             }),
-            Self::NextUpdateAtChanged { next_update_at } => json!({ "next_update_at": next_update_at }),
+            Self::NextUpdateAtChanged {
+                next_update_at,
+                daily_update_time: None,
+            } => json!({ "next_update_at": next_update_at }),
+            Self::NextUpdateAtChanged {
+                next_update_at,
+                daily_update_time: Some(daily_update_time),
+            } => json!({ "next_update_at": next_update_at, "daily_update_time": daily_update_time }),
             Self::StartChanged {
                 start_at,
                 first_period_hour,
@@ -469,9 +492,17 @@ impl SystemNoticeCatalog {
                 first_period_hour: hour.parse().ok()?,
             });
         }
+        if let Some(rest) = Self::between(context, "次回更新時刻が ", " になります）。") {
+            let (next_update_at, daily_update_time) = rest.split_once(" に変更されました（毎日の更新時刻も ")?;
+            return Some(Self::NextUpdateAtChanged {
+                next_update_at: next_update_at.to_string(),
+                daily_update_time: Some(daily_update_time.to_string()),
+            });
+        }
         if let Some(next_update_at) = Self::between(context, "次回更新時刻が ", " に変更されました。") {
             return Some(Self::NextUpdateAtChanged {
                 next_update_at: next_update_at.to_string(),
+                daily_update_time: None,
             });
         }
         if let Some(label) = Self::between(context, "", " が配置されました。") {
@@ -635,6 +666,11 @@ mod tests {
             SystemNoticeCatalog::ProgressConsensusReached,
             SystemNoticeCatalog::NextUpdateAtChanged {
                 next_update_at: "2026-11-27 21:00".to_string(),
+                daily_update_time: None,
+            },
+            SystemNoticeCatalog::NextUpdateAtChanged {
+                next_update_at: "2026-11-28 21:30".to_string(),
+                daily_update_time: Some("21:30".to_string()),
             },
             SystemNoticeCatalog::StartChanged {
                 start_at: "2026-12-06 21:00".to_string(),

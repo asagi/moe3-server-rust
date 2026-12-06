@@ -95,6 +95,7 @@ impl SqliteGameRepository {
                 regulation_duration_type INTEGER NOT NULL,
                 regulation_start_date TEXT NOT NULL,
                 regulation_first_period_hour INTEGER NOT NULL,
+                regulation_daily_update_minutes INTEGER,
                 status TEXT NOT NULL DEFAULT 'preparing',
                 is_draw INTEGER NOT NULL DEFAULT 0,
                 is_solo INTEGER NOT NULL DEFAULT 0,
@@ -149,6 +150,7 @@ impl SqliteGameRepository {
             .map_err(|error| RepositoryError::Unavailable(format!("create game tables: {}", error)))?;
 
         self.add_game_players_is_idle_column()?;
+        self.add_games_daily_update_minutes_column()?;
         self.migrate_ready_phase_initial_territories()?;
         self.migrate_release_eliminated_power_territories()?;
 
@@ -175,6 +177,36 @@ impl SqliteGameRepository {
             connection
                 .execute("ALTER TABLE game_players ADD COLUMN is_idle INTEGER NOT NULL DEFAULT 0", [])
                 .map_err(|error| RepositoryError::Unavailable(format!("add game_players.is_idle column: {}", error)))?;
+        }
+
+        Ok(())
+    }
+
+    ///
+    /// 既存 DB の games に regulation_daily_update_minutes 列が無い場合は追加する
+    ///
+    /// 毎日の更新時刻（JST、0 時からの経過分）。NULL の卓（列を足す前に作った卓）は
+    /// `regulation_first_period_hour` 時 0 分として読む。
+    ///
+    fn add_games_daily_update_minutes_column(&self) -> Result<(), RepositoryError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|error| RepositoryError::Unavailable(format!("lock sqlite connection: {}", error)))?;
+
+        let has_column: bool = connection
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('games') WHERE name = 'regulation_daily_update_minutes'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| RepositoryError::Unavailable(format!("inspect games table: {}", error)))?;
+        if !has_column {
+            connection
+                .execute("ALTER TABLE games ADD COLUMN regulation_daily_update_minutes INTEGER", [])
+                .map_err(|error| {
+                    RepositoryError::Unavailable(format!("add games.regulation_daily_update_minutes column: {}", error))
+                })?;
         }
 
         Ok(())
@@ -671,6 +703,7 @@ impl SqliteGameRepository {
             duration_type: i32,
             start_date: String,
             first_period_hour: i32,
+            daily_update_minutes: Option<i32>,
             status: String,
             is_draw: i32,
             is_solo: i32,
@@ -696,6 +729,7 @@ impl SqliteGameRepository {
                     is_draw: row.get(9)?,
                     is_solo: row.get(10)?,
                     next_update: row.get(11)?,
+                    daily_update_minutes: row.get(12)?,
                 })
             })
             .map_err(|error| RepositoryError::Unavailable(format!("query load games: {}", error)))?
@@ -716,6 +750,16 @@ impl SqliteGameRepository {
                     .map_err(|e| RepositoryError::Unavailable(format!("first_period_hour out of range: {}", e)))?,
             )
             .map_err(|e| RepositoryError::Unavailable(e.to_string()))?;
+            // 列を足す前に作った卓（NULL）は、開始時の更新時刻の 0 分のまま
+            let regulation = match row.daily_update_minutes {
+                Some(minutes) => regulation
+                    .with_daily_update_minutes(
+                        u16::try_from(minutes)
+                            .map_err(|e| RepositoryError::Unavailable(format!("daily_update_minutes out of range: {}", e)))?,
+                    )
+                    .map_err(|e| RepositoryError::Unavailable(e.to_string()))?,
+                None => regulation,
+            };
 
             let uuid = Uuid::parse_str(&row.uuid)
                 .map_err(|error| RepositoryError::Unavailable(format!("parse game uuid: {}", error)))?;
@@ -1101,8 +1145,9 @@ impl GameRepository for SqliteGameRepository {
                     is_solo,
                     next_update,
                     created_at,
-                    updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                    updated_at,
+                    regulation_daily_update_minutes
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
                 "#,
                 params![
                     game.uuid.to_string(),
@@ -1119,6 +1164,7 @@ impl GameRepository for SqliteGameRepository {
                     game.next_update_at.map(Self::serialize_next_update),
                     now,
                     now,
+                    i32::from(game.regulation.daily_update_minutes()),
                 ],
             )
             .map_err(|error| RepositoryError::Unavailable(format!("insert game: {}", error)))?;
@@ -1205,7 +1251,7 @@ impl GameRepository for SqliteGameRepository {
             r#"
             SELECT uuid, game_number, keyword, regulation_face_type, regulation_progress_mode,
                    regulation_duration_type, regulation_start_date, regulation_first_period_hour,
-                   status, is_draw, is_solo, next_update
+                   status, is_draw, is_solo, next_update, regulation_daily_update_minutes
             FROM games
             WHERE status NOT IN ('closed', 'aborted')
             "#,
@@ -1225,7 +1271,7 @@ impl GameRepository for SqliteGameRepository {
             r#"
             SELECT uuid, game_number, keyword, regulation_face_type, regulation_progress_mode,
                    regulation_duration_type, regulation_start_date, regulation_first_period_hour,
-                   status, is_draw, is_solo, next_update
+                   status, is_draw, is_solo, next_update, regulation_daily_update_minutes
             FROM games
             WHERE uuid = ?1
             "#,
@@ -1319,7 +1365,8 @@ impl GameRepository for SqliteGameRepository {
                     next_update = ?7,
                     updated_at = ?8,
                     regulation_start_date = ?9,
-                    regulation_first_period_hour = ?10
+                    regulation_first_period_hour = ?10,
+                    regulation_daily_update_minutes = ?11
                 WHERE uuid = ?1
                 "#,
                 params![
@@ -1333,6 +1380,7 @@ impl GameRepository for SqliteGameRepository {
                     now,
                     game.regulation.start_date.to_string(),
                     game.regulation.first_period_hour as i32,
+                    i32::from(game.regulation.daily_update_minutes()),
                 ],
             )
             .map_err(|error| RepositoryError::Unavailable(format!("update game: {}", error)))?;
@@ -2103,6 +2151,113 @@ mod tests {
             chrono::NaiveDate::from_ymd_opt(2026, 4, 21).expect("valid date")
         );
         assert_eq!(restored.regulation.first_period_hour, 21);
+    }
+
+    #[test]
+    fn insert_and_update_persist_daily_update_time_separately_from_first_period_hour() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+
+        let regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            chrono::NaiveDate::from_ymd_opt(2026, 4, 19).expect("valid date"),
+            0,
+        )
+        .expect("valid regulation");
+
+        let game = Game {
+            uuid: uuid::Uuid::now_v7(),
+            game_number: None,
+            keyword: None,
+            regulation,
+            players: vec![Player {
+                user_uuid: uuid::Uuid::now_v7(),
+                power: Some(Power::France),
+                is_accepting_draw: false,
+                progress_consented: false,
+                is_idle: false,
+                is_owner: true,
+                requested_power: Some(Power::France),
+            }],
+            phases: vec![Phase::new_ready()],
+            status: GameStatus::InProgress,
+            is_draw: false,
+            is_solo: false,
+            next_update_at: None,
+        };
+
+        let mut created = repository.insert(NewGame { game }).expect("insert should succeed");
+        let inserted = repository
+            .find_by_uuid(created.uuid)
+            .expect("find should succeed")
+            .expect("game should exist");
+        assert_eq!(
+            inserted.regulation.daily_update_time,
+            chrono::NaiveTime::from_hms_opt(0, 0, 0).expect("valid time")
+        );
+
+        created.regulation.daily_update_time = chrono::NaiveTime::from_hms_opt(21, 30, 0).expect("valid time");
+        repository.update(&created).expect("update should succeed");
+
+        let restored = repository
+            .find_by_uuid(created.uuid)
+            .expect("find should succeed")
+            .expect("game should exist");
+        assert_eq!(restored.regulation.first_period_hour, 0);
+        assert_eq!(
+            restored.regulation.daily_update_time,
+            chrono::NaiveTime::from_hms_opt(21, 30, 0).expect("valid time")
+        );
+    }
+
+    #[test]
+    fn init_schema_adds_daily_update_minutes_column_and_reads_legacy_games_on_the_hour() {
+        let connection = Connection::open_in_memory().expect("open in-memory db");
+        connection
+            .execute_batch(
+                r#"
+                CREATE TABLE games (
+                    uuid TEXT PRIMARY KEY,
+                    game_number INTEGER,
+                    keyword TEXT,
+                    regulation_face_type INTEGER NOT NULL,
+                    regulation_progress_mode INTEGER NOT NULL,
+                    regulation_duration_type INTEGER NOT NULL,
+                    regulation_start_date TEXT NOT NULL,
+                    regulation_first_period_hour INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'preparing',
+                    is_draw INTEGER NOT NULL DEFAULT 0,
+                    is_solo INTEGER NOT NULL DEFAULT 0,
+                    next_update TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                INSERT INTO games (
+                    uuid, regulation_face_type, regulation_progress_mode, regulation_duration_type,
+                    regulation_start_date, regulation_first_period_hour, status, created_at, updated_at
+                ) VALUES (
+                    '0193a000-0000-7000-8000-000000000001', 1, 1, 2,
+                    '2026-04-19', 21, 'in_progress', '2026-04-19T00:00:00Z', '2026-04-19T00:00:00Z'
+                );
+                "#,
+            )
+            .expect("create legacy table");
+        let repository = SqliteGameRepository {
+            connection: Arc::new(Mutex::new(connection)),
+        };
+
+        repository.init_schema().expect("init schema should succeed");
+
+        let restored = repository
+            .find_by_uuid(uuid::Uuid::parse_str("0193a000-0000-7000-8000-000000000001").expect("valid uuid"))
+            .expect("find should succeed")
+            .expect("game should exist");
+        assert_eq!(restored.regulation.first_period_hour, 21);
+        assert_eq!(
+            restored.regulation.daily_update_time,
+            chrono::NaiveTime::from_hms_opt(21, 0, 0).expect("valid time")
+        );
     }
 
     #[test]

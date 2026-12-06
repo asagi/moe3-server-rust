@@ -128,7 +128,13 @@ impl Game {
             && self.regulation.duration_type == DurationType::Normal
             && Self::is_main_phase(next_phase)
         {
-            return Self::next_day_at_first_period_hour(previous_next_update, self.regulation.first_period_hour);
+            // 撤退・調整は連続しても最大 2 フェイズ
+            let max_sub_phases_minutes = 2 * i64::from(self.regulation.duration_type.sub_phase_minutes());
+            return Self::next_day_at_daily_update_time(
+                previous_next_update,
+                self.regulation.daily_update_time,
+                chrono::Duration::minutes(max_sub_phases_minutes),
+            );
         }
 
         let duration_minutes = if Self::is_debrief_phase(next_phase) {
@@ -163,26 +169,74 @@ impl Game {
         Some(self.calculate_next_update(next_update, &following_phase))
     }
 
-    /// 次のフェイズの更新予定日時を、前回の更新予定日時の翌日の first_period_hour 時に切り上げる
-    fn next_day_at_first_period_hour(previous_next_update: NaiveDateTime, first_period_hour: u8) -> NaiveDateTime {
+    ///
+    /// 通常・定時進行の卓のメインフェイズで、次回更新時刻の時:分（JST）を毎日の更新時刻として引き継ぐ
+    ///
+    /// 時:分が今の毎日の更新時刻と違ったときだけ書き換えて `true` を返す。
+    /// 対象外の卓・フェイズ（短期・合意進行・撤退・調整・感想戦など）では何もせずに `false` を返す。
+    ///
+    pub(crate) fn carry_daily_update_time(&mut self, next_update: NaiveDateTime) -> bool {
+        let is_target = self.regulation.progress_mode == ProgressMode::Scheduled
+            && self.regulation.duration_type == DurationType::Normal
+            && self.phases.last().is_some_and(Self::is_main_phase);
+        if !is_target {
+            return false;
+        }
+
         let jst = FixedOffset::east_opt(9 * 60 * 60).expect("JST offset should be valid");
-        let previous_jst =
-            chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(previous_next_update, chrono::Utc).with_timezone(&jst);
+        let time_jst = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(next_update, chrono::Utc)
+            .with_timezone(&jst)
+            .time()
+            .with_second(0)
+            .and_then(|time| time.with_nanosecond(0))
+            .expect("zero seconds should be valid");
+        if time_jst == self.regulation.daily_update_time {
+            return false;
+        }
 
-        let next_date = previous_jst
-            .date_naive()
-            .succ_opt()
-            .expect("next day should exist for NaiveDate");
+        self.regulation.daily_update_time = time_jst;
+        true
+    }
 
-        jst.from_local_datetime(
-            &next_date
-                .and_hms_opt(u32::from(first_period_hour), 0, 0)
-                .expect("first_period_hour is validated in Regulation::new"),
-        )
-        .single()
-        .expect("JST local datetime should map uniquely")
-        .with_timezone(&chrono::Utc)
-        .naive_utc()
+    /// 毎日の更新時刻を JST の "HH:mm" 形式で返す
+    pub(crate) fn daily_update_time_jst(&self) -> String {
+        self.regulation.daily_update_time.format("%H:%M").to_string()
+    }
+
+    ///
+    /// 次のフェイズの更新予定日時を、前回の更新予定日時の翌日の毎日の更新時刻（JST）に切り上げる
+    ///
+    /// 前回の更新予定日時が毎日の更新時刻から `sub_phases_margin` 以内のあと（撤退・調整の期限）なら、
+    /// 毎日の更新時刻まで戻した日付を基準にする。毎日の更新時刻が 23:45 のように日付の変わり目に近いとき、
+    /// 撤退・調整で日付をまたいでもメインフェイズが 1 日ずれないようにするため。
+    ///
+    fn next_day_at_daily_update_time(
+        previous_next_update: NaiveDateTime,
+        daily_update_time: chrono::NaiveTime,
+        sub_phases_margin: chrono::Duration,
+    ) -> NaiveDateTime {
+        let jst = FixedOffset::east_opt(9 * 60 * 60).expect("JST offset should be valid");
+        let previous_jst = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(previous_next_update, chrono::Utc)
+            .with_timezone(&jst)
+            .naive_local();
+
+        let mut since_daily_update = previous_jst.time().signed_duration_since(daily_update_time);
+        if since_daily_update < chrono::Duration::zero() {
+            since_daily_update += chrono::Duration::days(1);
+        }
+        let base_jst = if since_daily_update <= sub_phases_margin {
+            previous_jst - since_daily_update
+        } else {
+            previous_jst
+        };
+
+        let next_date = base_jst.date().succ_opt().expect("next day should exist for NaiveDate");
+
+        jst.from_local_datetime(&next_date.and_time(daily_update_time))
+            .single()
+            .expect("JST local datetime should map uniquely")
+            .with_timezone(&chrono::Utc)
+            .naive_utc()
     }
 
     /// フェイズがサブフェイズ（メインフェイズ以外）かどうかを返す
@@ -404,6 +458,111 @@ mod tests {
         let following = game.calculate_following_main_update(utc(2026, 4, 22, 12, 30));
 
         assert_eq!(following, Some(utc(2026, 4, 23, 12, 0)));
+    }
+
+    /// 開始時の更新時刻が 0 時の通常・定時進行の卓で、毎日の更新時刻だけを `h:m`（JST）にする
+    fn scheduled_normal_game_with_daily_update_time(h: u32, m: u32) -> Game {
+        let mut regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            valid_date(),
+            0,
+        )
+        .expect("valid");
+        regulation.daily_update_time = chrono::NaiveTime::from_hms_opt(h, m, 0).expect("valid time");
+        sample_game(regulation)
+    }
+
+    #[test]
+    fn calculate_next_update_uses_daily_update_time_minutes_for_main_phase_even_after_sub_phases() {
+        let game = scheduled_normal_game_with_daily_update_time(21, 30);
+
+        // 春撤退（2026-04-22 21:45 JST = 12:45 UTC）→ 秋メインは翌日 21:30 JST
+        assert_eq!(
+            game.calculate_next_update(utc(2026, 4, 22, 12, 45), &Phase::new_fall_main(1901, 2)),
+            utc(2026, 4, 23, 12, 30)
+        );
+        // 調整（2026-04-22 22:00 JST = 13:00 UTC）→ 春メインは翌日 21:30 JST
+        assert_eq!(
+            game.calculate_next_update(utc(2026, 4, 22, 13, 0), &Phase::new_spring_main(1901, 4)),
+            utc(2026, 4, 23, 12, 30)
+        );
+        // 撤退・調整フェイズ自体の期限は今までどおり 15 分後
+        assert_eq!(
+            game.calculate_next_update(utc(2026, 4, 22, 12, 30), &Phase::new_spring_retreat(1901, 1)),
+            utc(2026, 4, 22, 12, 45)
+        );
+    }
+
+    #[test]
+    fn calculate_next_update_does_not_skip_a_day_when_sub_phases_cross_midnight() {
+        let game = scheduled_normal_game_with_daily_update_time(23, 50);
+
+        // 秋メインの期限 2026-04-22 23:50 JST → 秋撤退 2026-04-23 00:05 JST → 調整 00:20 JST
+        // → 春メインは 2026-04-23 23:50 JST（14:50 UTC）。04-24 にはずれない
+        assert_eq!(
+            game.calculate_next_update(utc(2026, 4, 22, 15, 5), &Phase::new_spring_main(1901, 4)),
+            utc(2026, 4, 23, 14, 50)
+        );
+        assert_eq!(
+            game.calculate_next_update(utc(2026, 4, 22, 15, 20), &Phase::new_spring_main(1901, 4)),
+            utc(2026, 4, 23, 14, 50)
+        );
+        // 撤退・調整なし（起点が毎日の更新時刻ちょうど）なら翌日
+        assert_eq!(
+            game.calculate_next_update(utc(2026, 4, 22, 14, 50), &Phase::new_spring_main(1901, 2)),
+            utc(2026, 4, 23, 14, 50)
+        );
+
+        // 0:00 更新の卓は今までどおり（起点 0:30 → 翌日 0:00）
+        let game = scheduled_normal_game_with_daily_update_time(0, 0);
+        assert_eq!(
+            game.calculate_next_update(utc(2026, 4, 22, 15, 30), &Phase::new_spring_main(1901, 4)),
+            utc(2026, 4, 23, 15, 0)
+        );
+    }
+
+    #[test]
+    fn carry_daily_update_time_sets_time_of_next_update_for_scheduled_normal_main_phase() {
+        let mut game = scheduled_normal_game_with_daily_update_time(0, 0);
+        game.phases = vec![Phase::new_spring_main(1900, 0)];
+
+        // 2026-11-28 21:30 JST = 12:30 UTC
+        assert!(game.carry_daily_update_time(utc(2026, 11, 28, 12, 30)));
+        assert_eq!(game.daily_update_time_jst(), "21:30");
+        assert_eq!(game.regulation.first_period_hour, 0, "start hour must not change");
+        assert_eq!(
+            game.calculate_following_main_update(utc(2026, 11, 28, 12, 30)),
+            Some(utc(2026, 11, 29, 12, 30))
+        );
+
+        // 日付だけを動かした（時:分が同じ）ときは変わらない
+        assert!(!game.carry_daily_update_time(utc(2026, 11, 29, 12, 30)));
+        assert_eq!(game.daily_update_time_jst(), "21:30");
+    }
+
+    #[test]
+    fn carry_daily_update_time_ignores_short_consensus_and_non_main_phases() {
+        let cases = [
+            (ProgressMode::Scheduled, DurationType::Short, Phase::new_spring_main(1900, 0)),
+            (ProgressMode::Consensus, DurationType::Normal, Phase::new_spring_main(1900, 0)),
+            (ProgressMode::Scheduled, DurationType::Normal, Phase::new_debrief(1901, 1)),
+            (
+                ProgressMode::Scheduled,
+                DurationType::Normal,
+                Phase::new_spring_retreat(1901, 1),
+            ),
+            (ProgressMode::Scheduled, DurationType::Normal, Phase::new_ready()),
+        ];
+        for (progress_mode, duration_type, phase) in cases {
+            let mut game =
+                sample_game(Regulation::new(FaceType::Girls, progress_mode, duration_type, valid_date(), 0).expect("valid"));
+            game.phases = vec![phase];
+
+            assert!(!game.carry_daily_update_time(utc(2026, 11, 28, 12, 30)));
+            assert_eq!(game.daily_update_time_jst(), "00:00");
+        }
     }
 
     #[test]

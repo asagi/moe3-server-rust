@@ -231,6 +231,10 @@ pub(crate) struct SetNextUpdateAtResult {
     pub next_update_at_jst: String,
     /// 変更後の次回更新時刻で今のフェイズが進んだときの、その次のメインフェイズの期限（JST）
     pub following_update_at_jst: Option<String>,
+    /// 毎日の更新時刻が変わったときの、変更後の毎日の更新時刻（JST の "HH:mm"）
+    ///
+    /// 通常・定時進行の卓のメインフェイズで、時:分を今の毎日の更新時刻から変えたときだけ入る（dry_run でも入る）。
+    pub daily_update_time_jst: Option<String>,
     /// 卓を保存したかどうか（同じ時刻・dry_run のときは false）
     pub changed: bool,
 }
@@ -597,9 +601,11 @@ where
     ///
     /// 卓主権限で次回更新時刻を変更する（現在時刻 `now`（UTC）を指定する版）
     ///
-    /// - 開戦前夜・メインフェイズ・感想戦の間だけ変更できる。
+    /// - メインフェイズ・感想戦の間だけ変更できる。
     /// - 変更後の時刻が `now + 30 分` 以前なら `TooSoon` を返す（同じ時刻なら何もせずに成功する）。
-    /// - `dry_run` なら検証と試算だけをして保存しない。
+    /// - 通常・定時進行の卓のメインフェイズでは、変更後の時:分（JST）を毎日の更新時刻として引き継ぐ。
+    ///   そのあとのメインフェイズの期限は、その時:分で計算する。
+    /// - `dry_run` なら検証と試算だけをして保存しない（試算は引き継いだ毎日の更新時刻で行う）。
     ///
     pub(crate) fn set_next_update_at_at(
         &self,
@@ -675,18 +681,20 @@ where
             .with_timezone(&chrono::Utc)
             .naive_utc();
 
-        let following_update_at_jst = game.calculate_following_main_update(new_next_update).map(|naive_utc| {
+        let format_jst = |naive_utc: chrono::NaiveDateTime| {
             chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive_utc, chrono::Utc)
                 .with_timezone(&jst)
                 .format("%Y-%m-%d %H:%M")
                 .to_string()
-        });
+        };
 
         if new_next_update == current_next_update {
+            let following_update_at_jst = game.calculate_following_main_update(new_next_update).map(format_jst);
             return Ok(SetNextUpdateAtResult {
                 game,
                 next_update_at_jst: command.next_update_at,
                 following_update_at_jst,
+                daily_update_time_jst: None,
                 changed: false,
             });
         }
@@ -695,17 +703,22 @@ where
             return Err(SetNextUpdateAtError::TooSoon);
         }
 
+        let mut updated_game = game;
+        let daily_update_time_changed = updated_game.carry_daily_update_time(new_next_update);
+        updated_game.next_update_at = Some(new_next_update);
+
+        let following_update_at_jst = updated_game.calculate_following_main_update(new_next_update).map(format_jst);
+        let daily_update_time_jst = daily_update_time_changed.then(|| updated_game.daily_update_time_jst());
+
         if command.dry_run {
             return Ok(SetNextUpdateAtResult {
-                game,
+                game: updated_game,
                 next_update_at_jst: command.next_update_at,
                 following_update_at_jst,
+                daily_update_time_jst,
                 changed: false,
             });
         }
-
-        let mut updated_game = game;
-        updated_game.next_update_at = Some(new_next_update);
 
         self.game_repository
             .update(&updated_game)
@@ -715,6 +728,7 @@ where
             game: updated_game,
             next_update_at_jst: command.next_update_at,
             following_update_at_jst,
+            daily_update_time_jst,
             changed: true,
         })
     }
@@ -731,6 +745,7 @@ where
     ///
     /// - 募集中・開始待ち（最新フェイズが開戦前夜）の間だけ変更できる。
     /// - レギュレーションの `start_date` / `first_period_hour` と、次回更新時刻（＝開始日時）をまとめて変える。
+    /// - 毎日の更新時刻は `first_period_hour` 時 0 分に戻す。
     /// - 開始日時が `now + 30 分` 以前なら `TooSoon` を返す（今と同じなら何もせずに成功する）。
     /// - `dry_run` なら検証と試算だけをして保存しない。
     ///
@@ -796,6 +811,7 @@ where
         let mut updated_game = game;
         let unchanged = updated_game.regulation.start_date == regulation.start_date
             && updated_game.regulation.first_period_hour == regulation.first_period_hour
+            && updated_game.regulation.daily_update_time == regulation.daily_update_time
             && updated_game.next_update_at == Some(new_start);
         updated_game.regulation = regulation;
         updated_game.next_update_at = Some(new_start);
@@ -3544,6 +3560,120 @@ mod tests {
         assert!(repository.updated_first().is_none(), "dry run must not save");
     }
 
+    /// 開始時の更新時刻が 0 時の、通常・定時進行の 1901 年春の卓
+    fn sample_scheduled_normal_in_progress_game() -> Game {
+        let mut game = sample_in_progress_game(Uuid::now_v7());
+        game.regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            chrono::NaiveDate::from_ymd_opt(2099, 6, 14).expect("valid date"),
+            0,
+        )
+        .expect("valid regulation");
+        game
+    }
+
+    #[test]
+    fn set_next_update_at_carries_time_to_daily_update_time_for_scheduled_normal_main_phase() {
+        // 毎日 0:00 更新の卓で、次回更新時刻を 6/16 0:00 → 6/16 21:30 に変える
+        let game = sample_scheduled_normal_in_progress_game();
+        let (result, repository) = run_set_next_update_at(game, "2099-06-16 00:00", "2099-06-16 21:30", "1901s", false);
+
+        let result = result.expect("update should succeed");
+        assert!(result.changed);
+        assert_eq!(result.following_update_at_jst.as_deref(), Some("2099-06-17 21:30"));
+        assert_eq!(result.daily_update_time_jst.as_deref(), Some("21:30"));
+
+        let updated = repository.updated_first().expect("update should be called");
+        assert_eq!(
+            updated.regulation.daily_update_time,
+            chrono::NaiveTime::from_hms_opt(21, 30, 0).unwrap()
+        );
+        assert_eq!(updated.regulation.first_period_hour, 0, "start hour must not change");
+        assert_eq!(
+            updated.regulation.start_date,
+            chrono::NaiveDate::from_ymd_opt(2099, 6, 14).unwrap()
+        );
+
+        // 秋メイン（撤退なし）・撤退をはさんだ秋メインのどちらも、翌日の 21:30 になる
+        let new_next_update = jst_to_utc("2099-06-16 21:30");
+        assert_eq!(
+            updated.calculate_next_update(new_next_update, &Phase::new_fall_main(1901, 2)),
+            jst_to_utc("2099-06-17 21:30")
+        );
+        let retreat_deadline = updated.calculate_next_update(new_next_update, &Phase::new_spring_retreat(1901, 2));
+        assert_eq!(retreat_deadline, jst_to_utc("2099-06-16 21:45"));
+        assert_eq!(
+            updated.calculate_next_update(retreat_deadline, &Phase::new_fall_main(1901, 3)),
+            jst_to_utc("2099-06-17 21:30")
+        );
+    }
+
+    #[test]
+    fn set_next_update_at_dry_run_returns_following_update_with_carried_time_without_saving() {
+        let game = sample_scheduled_normal_in_progress_game();
+        let (result, repository) = run_set_next_update_at(game, "2099-06-16 00:00", "2099-06-15 14:30", "1901s", true);
+
+        let result = result.expect("dry run should succeed");
+        assert!(!result.changed);
+        assert_eq!(result.following_update_at_jst.as_deref(), Some("2099-06-16 14:30"));
+        assert_eq!(result.daily_update_time_jst.as_deref(), Some("14:30"));
+        assert!(repository.updated_first().is_none(), "dry run must not save");
+    }
+
+    #[test]
+    fn set_next_update_at_keeps_daily_update_time_when_only_date_changes() {
+        let game = sample_scheduled_normal_in_progress_game();
+        let (result, repository) = run_set_next_update_at(game, "2099-06-16 00:00", "2099-06-17 00:00", "1901s", false);
+
+        let result = result.expect("update should succeed");
+        assert!(result.changed);
+        assert_eq!(result.daily_update_time_jst, None);
+        assert_eq!(result.following_update_at_jst.as_deref(), Some("2099-06-18 00:00"));
+
+        let updated = repository.updated_first().expect("update should be called");
+        assert_eq!(
+            updated.regulation.daily_update_time,
+            chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn set_next_update_at_keeps_daily_update_time_for_short_consensus_and_debrief() {
+        // 短期の卓
+        let game = sample_in_progress_game(Uuid::now_v7());
+        let daily_before = game.regulation.daily_update_time;
+        let (result, repository) = run_set_next_update_at(game, "2099-06-15 14:00", "2099-06-15 15:35", "1901s", false);
+        assert_eq!(result.expect("should succeed").daily_update_time_jst, None);
+        assert_eq!(repository.updated_first().unwrap().regulation.daily_update_time, daily_before);
+
+        // 合意進行の卓
+        let mut game = sample_scheduled_normal_in_progress_game();
+        game.regulation.progress_mode = ProgressMode::Consensus;
+        let (result, repository) = run_set_next_update_at(game, "2099-06-16 00:00", "2099-06-16 21:30", "1901s", false);
+        assert_eq!(result.expect("should succeed").daily_update_time_jst, None);
+        assert_eq!(
+            repository.updated_first().unwrap().regulation.daily_update_time,
+            chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+        );
+
+        // 感想戦
+        let mut game = sample_scheduled_normal_in_progress_game();
+        let last = game.phases.last().unwrap().clone();
+        game.phases.push(Phase::new_debrief(last.year, last.index));
+        game.status = GameStatus::Draw;
+        game.is_draw = true;
+        let (result, repository) = run_set_next_update_at(game, "2099-06-16 00:00", "2099-06-16 21:30", "debrief", false);
+        let result = result.expect("should succeed");
+        assert_eq!(result.daily_update_time_jst, None);
+        assert_eq!(result.following_update_at_jst, None);
+        assert_eq!(
+            repository.updated_first().unwrap().regulation.daily_update_time,
+            chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+        );
+    }
+
     #[test]
     fn set_next_update_at_dry_run_returns_same_errors_as_save() {
         let game = sample_in_progress_game(Uuid::now_v7());
@@ -3678,6 +3808,23 @@ mod tests {
                 assert_eq!(spring_deadline, jst_to_utc(expected_following));
             }
         }
+    }
+
+    #[test]
+    fn set_start_resets_minutes_of_daily_update_time() {
+        let mut game = sample_before_start_game(Uuid::now_v7(), GameStatus::Preparing);
+        game.regulation.daily_update_time = chrono::NaiveTime::from_hms_opt(0, 30, 0).unwrap();
+        let (result, repository) = run_set_start(game, (2099, 6, 18), 21, false, "2099-06-15 12:00");
+
+        let result = result.expect("update should succeed");
+        assert!(result.changed);
+        assert_eq!(result.following_update_at_jst.as_deref(), Some("2099-06-19 21:00"));
+        let updated = repository.updated_first().expect("update should be called");
+        assert_eq!(updated.regulation.first_period_hour, 21);
+        assert_eq!(
+            updated.regulation.daily_update_time,
+            chrono::NaiveTime::from_hms_opt(21, 0, 0).unwrap()
+        );
     }
 
     #[test]

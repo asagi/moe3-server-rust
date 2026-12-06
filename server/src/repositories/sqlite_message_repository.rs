@@ -1242,11 +1242,13 @@ impl SqliteMessageRepository {
         game_uuid: Uuid,
         turn: &str,
         next_update_at: &str,
+        daily_update_time: Option<&str>,
     ) -> Result<(), RepositoryError> {
         let connection = self.open_connection()?;
         self.init_schema(&connection)?;
         let catalog = SystemNoticeCatalog::NextUpdateAtChanged {
             next_update_at: next_update_at.to_string(),
+            daily_update_time: daily_update_time.map(str::to_string),
         };
         let message = Message {
             sender: None,
@@ -1824,7 +1826,10 @@ mod tests {
             .expect("append start season message should succeed");
         // 卓主が延長しても、記録済みのメインフェイズ開始の更新期限は書き換えない
         repository
-            .append_next_update_at_changed_message(game_uuid, "1901s", "2026-11-29 23:00")
+            .append_next_update_at_changed_message(game_uuid, "1901s", "2026-11-29 23:00", None)
+            .expect("append next update at changed message should succeed");
+        repository
+            .append_next_update_at_changed_message(game_uuid, "1901s", "2026-11-30 21:30", Some("21:30"))
             .expect("append next update at changed message should succeed");
 
         let result = repository.find_by_game_after(game_uuid, None).expect("should succeed");
@@ -1847,6 +1852,17 @@ mod tests {
             Some(SystemNoticeRecord {
                 notice_type: "next_update_at_changed".to_string(),
                 params: serde_json::json!({ "next_update_at": "2026-11-29 23:00" }),
+            })
+        );
+        assert_eq!(
+            result[3].context,
+            "次回更新時刻が 2026-11-30 21:30 に変更されました（毎日の更新時刻も 21:30 になります）。"
+        );
+        assert_eq!(
+            result[3].notice,
+            Some(SystemNoticeRecord {
+                notice_type: "next_update_at_changed".to_string(),
+                params: serde_json::json!({ "next_update_at": "2026-11-30 21:30", "daily_update_time": "21:30" }),
             })
         );
     }

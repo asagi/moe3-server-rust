@@ -1265,9 +1265,12 @@ where
 
     if result.changed {
         let turn = result.game.current_turn();
-        if let Err(error) =
-            message_repository.append_next_update_at_changed_message(result.game.uuid, &turn, &result.next_update_at_jst)
-        {
+        if let Err(error) = message_repository.append_next_update_at_changed_message(
+            result.game.uuid,
+            &turn,
+            &result.next_update_at_jst,
+            result.daily_update_time_jst.as_deref(),
+        ) {
             eprintln!(
                 "failed to persist NextUpdateAtChanged message (game_uuid={}): {}",
                 result.game.uuid, error
@@ -3775,6 +3778,103 @@ mod tests {
             message_repository.find_latest_message_uuid(game_uuid).unwrap().is_none(),
             "dry run must not append system message"
         );
+    }
+
+    #[test]
+    fn handle_set_next_update_at_carries_daily_update_time_and_keeps_start_at() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![UserRecord {
+            id: 1,
+            uuid: owner_uuid,
+            discord_user_id: "discord-owner".to_string(),
+            username: "owner".to_string(),
+            global_name: None,
+            avatar_hash: None,
+            avatar_url: None,
+            access_token: "token-owner".to_string(),
+            last_access_at: Utc::now(),
+            is_admin: false,
+        }]);
+        let mut game = sample_in_progress_game_with_next_update(owner_uuid);
+        game.regulation = crate::domain::Regulation::new(
+            crate::domain::FaceType::Girls,
+            crate::domain::ProgressMode::Scheduled,
+            crate::domain::DurationType::Normal,
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 24).unwrap(),
+            0,
+        )
+        .unwrap();
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let repo_clone = game_repository.clone();
+        let service = GameService::new(user_repository, game_repository);
+        let message_repository = new_test_message_repository();
+
+        let start_at_before = handle_get_game(&service, game_uuid, None)
+            .expect("get should succeed")
+            .game
+            .start_at;
+        assert_eq!(start_at_before, "2026-11-24 00:00");
+
+        let response = handle_set_next_update_at(
+            &service,
+            &message_repository,
+            SetNextUpdateAtRequest {
+                authorization: "Bearer token-owner".to_string(),
+                game_uuid,
+                next_update_at: "2099-06-15 21:30".to_string(),
+                season: "1901s".to_string(),
+                dry_run: false,
+            },
+        )
+        .expect("should succeed");
+
+        assert_eq!(response.following_update_at.as_deref(), Some("2099-06-16 21:30"));
+        assert_eq!(
+            repo_clone
+                .last_updated()
+                .expect("should be saved")
+                .regulation
+                .daily_update_time,
+            chrono::NaiveTime::from_hms_opt(21, 30, 0).unwrap()
+        );
+
+        // 実際に始まった日時（start_at）は変わらない
+        let start_at_after = handle_get_game(&service, game_uuid, None)
+            .expect("get should succeed")
+            .game
+            .start_at;
+        assert_eq!(start_at_after, start_at_before);
+
+        // システムメッセージに、変更後の毎日の更新時刻が入る
+        let messages = message_repository
+            .find_by_game_after(game_uuid, None)
+            .expect("should succeed");
+        let notice = messages.last().and_then(|m| m.notice.clone()).expect("notice should exist");
+        assert_eq!(notice.notice_type, "next_update_at_changed");
+        assert_eq!(
+            notice.params,
+            serde_json::json!({ "next_update_at": "2099-06-15 21:30", "daily_update_time": "21:30" })
+        );
+
+        // 日付だけを変えたときは、毎日の更新時刻を入れない
+        handle_set_next_update_at(
+            &service,
+            &message_repository,
+            SetNextUpdateAtRequest {
+                authorization: "Bearer token-owner".to_string(),
+                game_uuid,
+                next_update_at: "2099-06-16 21:30".to_string(),
+                season: "1901s".to_string(),
+                dry_run: false,
+            },
+        )
+        .expect("should succeed");
+        let messages = message_repository
+            .find_by_game_after(game_uuid, None)
+            .expect("should succeed");
+        let notice = messages.last().and_then(|m| m.notice.clone()).expect("notice should exist");
+        assert_eq!(notice.params, serde_json::json!({ "next_update_at": "2099-06-16 21:30" }));
     }
 
     #[test]
