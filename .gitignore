@@ -29,3 +29,5 @@ target
 *.sqlite3
 *.db
 *.db.lock
+*.db-shm
+*.db-wal
