@@ -372,6 +372,7 @@ impl MainAdjudicator {
     pub(crate) fn handle_remaining_move_orders(orders: &mut [Order], standoff_codes: &mut Vec<String>) {
         let mut dest_codes = orders.collect_valid_move_destination_code_set();
         let mut dest_snapshots: HashSet<Vec<&str>> = HashSet::new();
+        let mut deferred_standoff_codes: HashSet<&str> = HashSet::new();
 
         loop {
             let Some(target_code) = dest_codes.shift_remove_index(0) else {
@@ -385,15 +386,30 @@ impl MainAdjudicator {
                 for idx in orders.collect_valid_move_idxs() {
                     orders[idx].set_success();
                 }
+                // 再判定を保留したままのスタンドオフを確定させる
+                for code in deferred_standoff_codes {
+                    standoff_codes.push(code[..3].to_string());
+                }
                 break;
             }
 
             // target_location に対する攻撃競争の勝者を取得
             let Some(attacker_idx) = handle_conflicting(orders, target_code, standoff_codes, true) else {
+                if is_standoff_caused_by_unresolved_occupant(orders, target_code) {
+                    // 移動先の駐留軍の移動が未解決のまま駐留軍勢力の支援を除外したことでスタンドオフとなった場合は、
+                    // 駐留軍の移動解決後に再判定する（駐留軍が退去すれば駐留軍勢力の支援も有効となる）
+                    standoff_codes.retain(|code| code != &target_code[..3]);
+                    deferred_standoff_codes.insert(target_code);
+                    dest_codes.insert(target_code);
+                    continue;
+                }
+
                 // 単独勝者がいなければ関係全軍移動失敗
+                deferred_standoff_codes.remove(target_code);
                 dest_snapshots.clear();
                 continue;
             };
+            deferred_standoff_codes.remove(target_code);
 
             // 移動先の状況を確認
             let Some(occupant_idx) = orders.find_occupant_order_idx(target_code) else {
@@ -652,6 +668,23 @@ fn is_target_safe_without_own_support(orders: &[Order], target_idx: usize) -> bo
         return true;
     }
     false
+}
+
+/// 移動先の駐留軍の移動が未解決であり、かつ駐留軍勢力の支援を除外しなければ単独勝者が決まるかを判定する
+fn is_standoff_caused_by_unresolved_occupant(orders: &[Order], target_code: &str) -> bool {
+    let Some(occupant_idx) = orders.find_occupant_order_idx(target_code) else {
+        return false;
+    };
+    if !matches!(orders[occupant_idx].kind, OrderKind::Move(_)) || !orders[occupant_idx].is_valid() {
+        return false;
+    }
+
+    let conflict_idxs: Vec<usize> = orders
+        .collect_non_dislodged_move_idxs()
+        .into_iter()
+        .filter(|&idx| orders[idx].dest().code() == target_code)
+        .collect();
+    get_unique_winner_idx(&calc_conflict_strengths(orders, &conflict_idxs, None)).is_some()
 }
 
 /// 戦闘解決
