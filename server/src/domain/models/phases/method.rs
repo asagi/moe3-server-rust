@@ -755,6 +755,7 @@ fn resolve_orders_for_adjustment_phase(current_phase: &mut Phase) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::models::order::OrderStatus;
     use crate::domain::test::a;
     use crate::domain::test::f;
     use crate::domain::test::p;
@@ -1364,6 +1365,54 @@ mod tests {
         let phases = context.phases();
         assert_eq!(phases[0].territories, expected);
         assert_eq!(phases[1].territories, expected);
+    }
+
+    /// 退去する自軍への移動: 退去が成功すれば自国の支援は除外されず有効となる
+    ///
+    /// Austria:
+    ///     F Greece - Bulgaria(sc)
+    ///     A Bulgaria - Rumania
+    ///     A Serbia Supports F Greece - Bulgaria(sc)
+    ///
+    /// Turkey:
+    ///     A Constantinople - Bulgaria
+    ///     F Aegean Sea Supports A Constantinople - Bulgaria
+    ///
+    /// Italy:
+    ///     F Ionian Sea - Aegean Sea
+    ///
+    /// F Aegean Sea の支援はカットされ、A Bulgaria が退去するので F Greece は Bulgaria(sc) に移動する。
+    #[test]
+    fn test_support_from_occupant_power_counts_when_occupant_moves_away() {
+        let mut phase = Phase::new_fall_main(1904, 1);
+        let unit_a_bul = a("a", "bul");
+        let unit_a_gre = f("a", "gre");
+        let unit_a_ser = a("a", "ser");
+        let unit_t_con = a("t", "con");
+        let unit_t_aeg = f("t", "aeg");
+        let unit_i_ion = f("i", "ion");
+        phase.units.push(unit_a_bul);
+        phase.units.push(unit_a_gre);
+        phase.units.push(unit_a_ser);
+        phase.units.push(unit_t_con);
+        phase.units.push(unit_t_aeg);
+        phase.units.push(unit_i_ion);
+        phase.orders.push(unit_a_gre.move_to(p("bul_sc")));
+        phase.orders.push(unit_a_bul.move_to(p("rum")));
+        phase.orders.push(unit_a_ser.support_move(unit_a_gre, p("bul_sc")));
+        phase.orders.push(unit_t_con.move_to(p("bul")));
+        phase.orders.push(unit_t_aeg.support_move(unit_t_con, p("bul")));
+        phase.orders.push(unit_i_ion.move_to(p("aeg")));
+        resolve_orders_for_main_phase(&mut phase);
+        assert_eq!(phase.orders[0].status, OrderStatus::Success);
+        assert_eq!(phase.orders[1].status, OrderStatus::Success);
+        assert_eq!(phase.orders[2].status, OrderStatus::Valid);
+        assert_eq!(phase.orders[3].status, OrderStatus::Failure);
+        assert_eq!(phase.orders[4].status, OrderStatus::Cut);
+        assert_eq!(phase.orders[5].status, OrderStatus::Failure);
+        assert!(phase.units.contains(&a("a", "rum")));
+        assert!(phase.units.contains(&f("a", "bul_sc")));
+        assert!(phase.standoff_codes.is_empty());
     }
 }
 
