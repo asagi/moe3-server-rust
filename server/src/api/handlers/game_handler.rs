@@ -2729,8 +2729,13 @@ mod tests {
                 .borrow()
                 .iter()
                 .filter(|g| match filter {
-                    GameStatusFilter::Active => !matches!(g.status, GameStatus::Closed | GameStatus::Aborted),
-                    GameStatusFilter::Closed => matches!(g.status, GameStatus::Closed),
+                    GameStatusFilter::Active => !matches!(
+                        g.status,
+                        GameStatus::Solo | GameStatus::Draw | GameStatus::Closed | GameStatus::Aborted
+                    ),
+                    GameStatusFilter::Closed => {
+                        matches!(g.status, GameStatus::Solo | GameStatus::Draw | GameStatus::Closed)
+                    }
                     GameStatusFilter::Aborted => matches!(g.status, GameStatus::Aborted),
                 })
                 .map(game_to_summary_test)
@@ -2755,8 +2760,13 @@ mod tests {
                 .filter(|g| g.players.iter().any(|p| p.user_uuid == user_uuid))
                 .filter(|g| match filter {
                     None => true,
-                    Some(GameStatusFilter::Active) => !matches!(g.status, GameStatus::Closed | GameStatus::Aborted),
-                    Some(GameStatusFilter::Closed) => matches!(g.status, GameStatus::Closed),
+                    Some(GameStatusFilter::Active) => !matches!(
+                        g.status,
+                        GameStatus::Solo | GameStatus::Draw | GameStatus::Closed | GameStatus::Aborted
+                    ),
+                    Some(GameStatusFilter::Closed) => {
+                        matches!(g.status, GameStatus::Solo | GameStatus::Draw | GameStatus::Closed)
+                    }
                     Some(GameStatusFilter::Aborted) => matches!(g.status, GameStatus::Aborted),
                 })
                 .map(game_to_summary_test)
@@ -5474,10 +5484,12 @@ mod tests {
             last_access_at: Utc::now(),
             is_admin: false,
         }]);
-        let active = build_game_for_get_games_tests(uuid::Uuid::now_v7(), owner_uuid, GameStatus::Solo);
+        let active = build_game_for_get_games_tests(uuid::Uuid::now_v7(), owner_uuid, GameStatus::InProgress);
+        let solo = build_game_for_get_games_tests(uuid::Uuid::now_v7(), owner_uuid, GameStatus::Solo);
         let closed = build_game_for_get_games_tests(uuid::Uuid::now_v7(), owner_uuid, GameStatus::Closed);
+        let solo_uuid = solo.uuid;
         let closed_uuid = closed.uuid;
-        let game_repository = InMemoryGameRepository::new_with_games(vec![active, closed]);
+        let game_repository = InMemoryGameRepository::new_with_games(vec![active, solo, closed]);
         let service = GameService::new(user_repository, game_repository);
 
         let request = |status: Option<&str>| GetGamesRequest {
@@ -5489,15 +5501,27 @@ mod tests {
         };
 
         let all = handle_get_games(&service, request(None)).expect("should succeed");
-        assert_eq!(all.total, 2);
+        assert_eq!(all.total, 3);
 
+        // 感想戦の卓（Solo）は active に含めない
         let active_only = handle_get_games(&service, request(Some("active"))).expect("should succeed");
         assert_eq!(active_only.total, 1);
-        assert_eq!(active_only.games[0].status, "solo");
+        assert_eq!(active_only.games[0].status, "in_progress");
 
+        // 感想戦の卓（Solo）は closed に含める。レスポンスの status はそのまま
         let closed_only = handle_get_games(&service, request(Some("closed"))).expect("should succeed");
-        assert_eq!(closed_only.total, 1);
-        assert_eq!(closed_only.games[0].game_uuid, closed_uuid);
+        assert_eq!(closed_only.total, 2);
+        let status_of = |uuid| {
+            closed_only
+                .games
+                .iter()
+                .find(|g| g.game_uuid == uuid)
+                .expect("game should be listed")
+                .status
+                .clone()
+        };
+        assert_eq!(status_of(solo_uuid), "solo");
+        assert_eq!(status_of(closed_uuid), "closed");
 
         let aborted_only = handle_get_games(&service, request(Some("aborted"))).expect("should succeed");
         assert_eq!(aborted_only.total, 0);

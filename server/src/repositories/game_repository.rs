@@ -28,9 +28,11 @@ pub(crate) struct NewGame {
 ///
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GameStatusFilter {
-    /// Aborted・Closed 以外のすべてのステータス
+    /// Solo・Draw・Closed・Aborted 以外のすべてのステータス
     Active,
+    /// 感想戦（Solo・Draw）とクローズ済み（Closed）
     Closed,
+    /// 中止済み（Aborted）
     Aborted,
 }
 
