@@ -1620,8 +1620,13 @@ mod tests {
                 .borrow()
                 .iter()
                 .filter(|g| match filter {
-                    GameStatusFilter::Active => !matches!(g.status, GameStatus::Closed | GameStatus::Aborted),
-                    GameStatusFilter::Closed => matches!(g.status, GameStatus::Closed),
+                    GameStatusFilter::Active => !matches!(
+                        g.status,
+                        GameStatus::Solo | GameStatus::Draw | GameStatus::Closed | GameStatus::Aborted
+                    ),
+                    GameStatusFilter::Closed => {
+                        matches!(g.status, GameStatus::Solo | GameStatus::Draw | GameStatus::Closed)
+                    }
                     GameStatusFilter::Aborted => matches!(g.status, GameStatus::Aborted),
                 })
                 .map(game_to_summary)
@@ -1646,8 +1651,13 @@ mod tests {
                 .filter(|g| g.players.iter().any(|p| p.user_uuid == user_uuid))
                 .filter(|g| match filter {
                     None => true,
-                    Some(GameStatusFilter::Active) => !matches!(g.status, GameStatus::Closed | GameStatus::Aborted),
-                    Some(GameStatusFilter::Closed) => matches!(g.status, GameStatus::Closed),
+                    Some(GameStatusFilter::Active) => !matches!(
+                        g.status,
+                        GameStatus::Solo | GameStatus::Draw | GameStatus::Closed | GameStatus::Aborted
+                    ),
+                    Some(GameStatusFilter::Closed) => {
+                        matches!(g.status, GameStatus::Solo | GameStatus::Draw | GameStatus::Closed)
+                    }
                     Some(GameStatusFilter::Aborted) => matches!(g.status, GameStatus::Aborted),
                 })
                 .map(game_to_summary)

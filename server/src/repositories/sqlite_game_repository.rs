@@ -1678,10 +1678,12 @@ const GAME_SUMMARY_ORDER: &str = "g.game_number IS NOT NULL, g.game_number DESC,
 ///
 /// ステータスフィルタに対応する SQL 条件式（`games` テーブルの別名 `g` 前提）を返す
 ///
+/// 感想戦の卓（Solo・Draw）は `Closed` に含め、`Active` からは除く。
+///
 fn status_filter_condition(filter: GameStatusFilter) -> &'static str {
     match filter {
-        GameStatusFilter::Active => "g.status NOT IN ('closed', 'aborted')",
-        GameStatusFilter::Closed => "g.status = 'closed'",
+        GameStatusFilter::Active => "g.status NOT IN ('solo', 'draw', 'closed', 'aborted')",
+        GameStatusFilter::Closed => "g.status IN ('solo', 'draw', 'closed')",
         GameStatusFilter::Aborted => "g.status = 'aborted'",
     }
 }
@@ -2554,6 +2556,107 @@ mod transaction_tests {
         assert_eq!(total, 1);
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].uuid, closed.uuid);
+    }
+
+    #[test]
+    fn find_paginated_by_status_treats_finished_games_as_closed() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+        let owner = uuid::Uuid::now_v7();
+        let in_progress = sample_game(uuid::Uuid::now_v7(), owner, GameStatus::InProgress);
+        let solo = sample_game(uuid::Uuid::now_v7(), owner, GameStatus::Solo);
+        let draw = sample_game(uuid::Uuid::now_v7(), owner, GameStatus::Draw);
+        let closed = sample_game(uuid::Uuid::now_v7(), owner, GameStatus::Closed);
+        let aborted = sample_game(uuid::Uuid::now_v7(), owner, GameStatus::Aborted);
+        for game in [&in_progress, &solo, &draw, &closed, &aborted] {
+            repository.insert(NewGame { game: game.clone() }).expect("insert");
+        }
+        let uuids_of =
+            |summaries: &[GameSummary]| -> std::collections::HashSet<uuid::Uuid> { summaries.iter().map(|s| s.uuid).collect() };
+
+        let (summaries, total) = repository
+            .find_paginated_by_status(GameStatusFilter::Active, 1, 20)
+            .expect("active");
+        assert_eq!(total, 1);
+        assert_eq!(uuids_of(&summaries), [in_progress.uuid].into_iter().collect());
+
+        let (summaries, total) = repository
+            .find_paginated_by_status(GameStatusFilter::Closed, 1, 20)
+            .expect("closed");
+        assert_eq!(total, 3);
+        assert_eq!(
+            uuids_of(&summaries),
+            [solo.uuid, draw.uuid, closed.uuid].into_iter().collect()
+        );
+
+        let (summaries, total) = repository
+            .find_paginated_by_status(GameStatusFilter::Aborted, 1, 20)
+            .expect("aborted");
+        assert_eq!(total, 1);
+        assert_eq!(uuids_of(&summaries), [aborted.uuid].into_iter().collect());
+    }
+
+    #[test]
+    fn find_paginated_by_status_counts_finished_games_as_closed_across_pages() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+        let owner = uuid::Uuid::now_v7();
+        for status in [
+            GameStatus::Solo,
+            GameStatus::Draw,
+            GameStatus::Closed,
+            GameStatus::Closed,
+            GameStatus::InProgress,
+        ] {
+            let game = sample_game(uuid::Uuid::now_v7(), owner, status);
+            repository.insert(NewGame { game }).expect("insert");
+        }
+
+        let (page1, total) = repository
+            .find_paginated_by_status(GameStatusFilter::Closed, 1, 3)
+            .expect("page 1");
+        let (page2, total2) = repository
+            .find_paginated_by_status(GameStatusFilter::Closed, 2, 3)
+            .expect("page 2");
+        assert_eq!(total, 4);
+        assert_eq!(total2, 4);
+        assert_eq!(page1.len(), 3);
+        assert_eq!(page2.len(), 1);
+    }
+
+    #[test]
+    fn find_paginated_by_user_uuid_treats_finished_games_as_closed() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+        let user_a = uuid::Uuid::now_v7();
+        let user_b = uuid::Uuid::now_v7();
+        let in_progress = sample_game(uuid::Uuid::now_v7(), user_a, GameStatus::InProgress);
+        let solo = sample_game(uuid::Uuid::now_v7(), user_a, GameStatus::Solo);
+        let draw = sample_game(uuid::Uuid::now_v7(), user_a, GameStatus::Draw);
+        let closed = sample_game(uuid::Uuid::now_v7(), user_a, GameStatus::Closed);
+        let other_solo = sample_game(uuid::Uuid::now_v7(), user_b, GameStatus::Solo);
+        for game in [&in_progress, &solo, &draw, &closed, &other_solo] {
+            repository.insert(NewGame { game: game.clone() }).expect("insert");
+        }
+        let uuids_of =
+            |summaries: &[GameSummary]| -> std::collections::HashSet<uuid::Uuid> { summaries.iter().map(|s| s.uuid).collect() };
+
+        let (summaries, total) = repository
+            .find_paginated_by_user_uuid(user_a, Some(GameStatusFilter::Active), 1, 20)
+            .expect("active");
+        assert_eq!(total, 1);
+        assert_eq!(uuids_of(&summaries), [in_progress.uuid].into_iter().collect());
+
+        let (summaries, total) = repository
+            .find_paginated_by_user_uuid(user_a, Some(GameStatusFilter::Closed), 1, 20)
+            .expect("closed");
+        assert_eq!(total, 3);
+        assert_eq!(
+            uuids_of(&summaries),
+            [solo.uuid, draw.uuid, closed.uuid].into_iter().collect()
+        );
+
+        let (_, total) = repository
+            .find_paginated_by_user_uuid(user_a, Some(GameStatusFilter::Closed), 2, 2)
+            .expect("closed page 2");
+        assert_eq!(total, 3);
     }
 
     #[test]
