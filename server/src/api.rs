@@ -65,6 +65,7 @@ pub(crate) use responses::GameBoardPowerResponse;
 pub(crate) use responses::GameBoardTerritoryResponse;
 pub(crate) use responses::GameBoardUnitResponse;
 pub(crate) use responses::GameListItem;
+pub(crate) use responses::GameListItemOwner;
 pub(crate) use responses::GameListItemRegulation;
 pub(crate) use responses::GameLogMessage;
 pub(crate) use responses::GameLogNotice;

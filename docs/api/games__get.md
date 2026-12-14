@@ -7,6 +7,7 @@
 - ステータス指定検索は認証不要、ユーザー指定検索は認証必須
 - ユーザー指定検索は、指定ユーザーがプレイヤーとして参加している卓を返す（`status` を併用するとステータスでも絞り込む）
 - ステータス指定検索でも `Authorization` を付与すると、各卓の `is_owner` にリクエスト者が卓主かどうかが反映される
+- 各卓に卓主のプロフィール（`owner`）を付ける。検索モード・認証の有無・卓のステータスにかかわらず返す
 
 ## HTTP
 
@@ -104,7 +105,11 @@ Authorization: Bearer <access_token>
       },
       "player_count": 3,
       "is_owner": false,
-      "is_private": true
+      "is_private": true,
+      "owner": {
+        "username": "asagi",
+        "global_name": "あさぎ"
+      }
     }
   ],
   "total": 1,
@@ -128,6 +133,16 @@ Authorization: Bearer <access_token>
 | `player_count`   | `number`         | 現在の参加人数                                       |
 | `is_owner`       | `boolean`        | リクエスト者がその卓の卓主か（未認証時は `false`）   |
 | `is_private`     | `boolean`        | 鍵卓か（[卓情報取得 API](./games-game-uuid__get.md) の `is_private` と同じ値）。鍵（キーワード）そのものは返さない |
+| `owner`          | `object \| null` | 卓主のプロフィール（下表参照）。卓主が見つからない場合は `null` |
+
+#### `owner` フィールド
+
+| フィールド    | 型               | 説明                                                                                       |
+| ------------- | ---------------- | ------------------------------------------------------------------------------------------ |
+| `username`    | `string`         | Discord のユーザー名（[卓情報取得 API](./games-game-uuid__get.md) の `players[].user.username` と同じ値） |
+| `global_name` | `string \| null` | Discord の表示名（同 `players[].user.global_name` と同じ値）                               |
+
+- Discord の数値 ID（`discord_user_id`）とアバター（`avatar_url`）は返さない
 
 #### `status` の値
 

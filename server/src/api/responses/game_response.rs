@@ -182,6 +182,19 @@ pub(crate) struct GameListItem {
     pub is_owner: bool,
     /// 鍵卓かどうか（鍵のキーワードそのものは返さない）
     pub is_private: bool,
+    /// 卓主のプロフィール（卓主が見つからない場合は `None`）
+    pub owner: Option<GameListItemOwner>,
+}
+
+///
+/// 卓一覧レスポンスの卓主構造体
+///
+/// Discord の数値 ID は画面に出さない方針のため含めない。アバターは一覧では使わないため含めない。
+///
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct GameListItemOwner {
+    pub username: String,
+    pub global_name: Option<String>,
 }
 
 ///

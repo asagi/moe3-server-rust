@@ -88,6 +88,7 @@ pub(crate) use super::GameBoardPowerResponse;
 pub(crate) use super::GameBoardTerritoryResponse;
 pub(crate) use super::GameBoardUnitResponse;
 pub(crate) use super::GameListItem;
+pub(crate) use super::GameListItemOwner;
 pub(crate) use super::GameListItemRegulation;
 pub(crate) use super::GameLogMessage;
 pub(crate) use super::GameLogNotice;
