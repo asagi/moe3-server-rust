@@ -28,6 +28,7 @@ use super::DiscordIdentityProvider;
 use super::DurationType;
 use super::FaceType;
 use super::GameListItem;
+use super::GameListItemOwner;
 use super::GameListItemRegulation;
 use super::GameRepository;
 use super::GameService;
@@ -1440,6 +1441,33 @@ where
     }
 }
 
+///
+/// 卓一覧の各卓の卓主のプロフィールを引く
+///
+/// 同じ卓主の卓が複数あっても 1 回だけ引く。`users` にいない卓主は `None` にする。
+///
+fn find_game_list_owners<U, G>(
+    service: &GameService<U, G>,
+    games: &[crate::GameSummary],
+) -> Result<std::collections::HashMap<Uuid, Option<GameListItemOwner>>, RepositoryError>
+where
+    U: UserRepository,
+    G: GameRepository,
+{
+    let mut owners = std::collections::HashMap::new();
+    for owner_user_uuid in games.iter().filter_map(|game| game.owner_user_uuid) {
+        if owners.contains_key(&owner_user_uuid) {
+            continue;
+        }
+        let owner = service.find_user_by_uuid(owner_user_uuid)?.map(|user| GameListItemOwner {
+            username: user.username,
+            global_name: user.global_name,
+        });
+        owners.insert(owner_user_uuid, owner);
+    }
+    Ok(owners)
+}
+
 /// 卓一覧取得の純粋関数（テスト可能）
 pub(crate) fn handle_get_games<U, G>(
     service: &GameService<U, G>,
@@ -1473,6 +1501,9 @@ where
 
     let viewer_user_uuid = service
         .find_viewer_user_uuid(optional_bearer_token(request.authorization.as_deref()))
+        .map_err(|error| GetGamesHandlerError::Service(ListGamesError::Repository(error)))?;
+
+    let owners = find_game_list_owners(service, &result.games)
         .map_err(|error| GetGamesHandlerError::Service(ListGamesError::Repository(error)))?;
 
     let jst = chrono::FixedOffset::east_opt(9 * 60 * 60).expect("JST offset");
@@ -1526,6 +1557,7 @@ where
                 player_count: game.player_count,
                 is_owner: viewer_user_uuid.is_some() && game.owner_user_uuid == viewer_user_uuid,
                 is_private: game.is_private,
+                owner: game.owner_user_uuid.and_then(|uuid| owners.get(&uuid).cloned().flatten()),
             }
         })
         .collect();
@@ -5292,6 +5324,141 @@ mod tests {
         assert!(json.contains("\"is_private\":true"), "json: {}", json);
         assert!(!json.contains("secret-keyword"), "json: {}", json);
         assert!(!json.contains("keyword"), "json: {}", json);
+    }
+
+    fn get_games_request_for_owner_tests(authorization: Option<&str>, user: Option<&str>) -> GetGamesRequest {
+        GetGamesRequest {
+            authorization: authorization.map(|s| s.to_string()),
+            status: None,
+            user: user.map(|s| s.to_string()),
+            page: 1,
+            per_page: 20,
+        }
+    }
+
+    #[test]
+    fn handle_get_games_returns_owner_profile() {
+        let alice_uuid = uuid::Uuid::now_v7();
+        let bob_uuid = uuid::Uuid::now_v7();
+        let mut alice = user_record_for_is_owner_tests(1, alice_uuid, "alice");
+        alice.global_name = Some("アリス".to_string());
+        alice.avatar_url = Some("https://cdn.example.com/avatars/alice.png".to_string());
+        let bob = user_record_for_is_owner_tests(2, bob_uuid, "bob");
+        let user_repository = InMemoryUserRepository::new(vec![alice, bob]);
+        let alice_game = build_game_for_get_games_tests(uuid::Uuid::now_v7(), alice_uuid, GameStatus::Preparing);
+        let alice_game2 = build_game_for_get_games_tests(uuid::Uuid::now_v7(), alice_uuid, GameStatus::InProgress);
+        let bob_game = build_game_for_get_games_tests(uuid::Uuid::now_v7(), bob_uuid, GameStatus::InProgress);
+        let (alice_game_uuid, alice_game2_uuid, bob_game_uuid) = (alice_game.uuid, alice_game2.uuid, bob_game.uuid);
+        let game_repository = InMemoryGameRepository::new_with_games(vec![alice_game, alice_game2, bob_game]);
+        let service = GameService::new(user_repository, game_repository);
+
+        // 未認証でも返す
+        let response = handle_get_games(&service, get_games_request_for_owner_tests(None, None)).expect("should succeed");
+
+        let owner_of = |uuid| {
+            response
+                .games
+                .iter()
+                .find(|g| g.game_uuid == uuid)
+                .expect("game")
+                .owner
+                .clone()
+        };
+        let alice_owner = Some(GameListItemOwner {
+            username: "alice".to_string(),
+            global_name: Some("アリス".to_string()),
+        });
+        assert_eq!(owner_of(alice_game_uuid), alice_owner);
+        assert_eq!(owner_of(alice_game2_uuid), alice_owner);
+        // global_name がない卓主は null
+        assert_eq!(
+            owner_of(bob_game_uuid),
+            Some(GameListItemOwner {
+                username: "bob".to_string(),
+                global_name: None,
+            })
+        );
+
+        // 数値 ID とアバターは返さない
+        let json = serde_json::to_string(&response).expect("serialize");
+        assert!(
+            json.contains("\"owner\":{\"username\":\"alice\",\"global_name\":\"アリス\"}"),
+            "json: {}",
+            json
+        );
+        assert!(
+            json.contains("\"owner\":{\"username\":\"bob\",\"global_name\":null}"),
+            "json: {}",
+            json
+        );
+        assert!(!json.contains("discord_user_id"), "json: {}", json);
+        assert!(!json.contains("avatar"), "json: {}", json);
+    }
+
+    #[test]
+    fn handle_get_games_returns_owner_profile_for_user_query() {
+        let alice_uuid = uuid::Uuid::now_v7();
+        let bob_uuid = uuid::Uuid::now_v7();
+        let mut alice = user_record_for_is_owner_tests(1, alice_uuid, "alice");
+        alice.global_name = Some("アリス".to_string());
+        let bob = user_record_for_is_owner_tests(2, bob_uuid, "bob");
+        let user_repository = InMemoryUserRepository::new(vec![alice, bob]);
+        // bob が卓主で alice が参加している卓
+        let mut game = build_game_for_get_games_tests(uuid::Uuid::now_v7(), bob_uuid, GameStatus::Preparing);
+        let mut alice_player = game.players[0];
+        alice_player.user_uuid = alice_uuid;
+        alice_player.is_owner = false;
+        game.players.push(alice_player);
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let service = GameService::new(user_repository, game_repository);
+
+        let response = handle_get_games(
+            &service,
+            get_games_request_for_owner_tests(Some("Bearer token-alice"), Some("1001")),
+        )
+        .expect("should succeed");
+
+        assert_eq!(response.games.len(), 1);
+        assert!(!response.games[0].is_owner);
+        assert_eq!(
+            response.games[0].owner,
+            Some(GameListItemOwner {
+                username: "bob".to_string(),
+                global_name: None,
+            })
+        );
+    }
+
+    #[test]
+    fn handle_get_games_returns_null_owner_when_owner_not_found() {
+        let alice_uuid = uuid::Uuid::now_v7();
+        let missing_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![user_record_for_is_owner_tests(1, alice_uuid, "alice")]);
+        // 卓主が参加者にいない卓
+        let mut ownerless = build_game_for_get_games_tests(uuid::Uuid::now_v7(), alice_uuid, GameStatus::Preparing);
+        ownerless.players[0].is_owner = false;
+        // 卓主が users にいない卓
+        let missing_owner = build_game_for_get_games_tests(uuid::Uuid::now_v7(), missing_uuid, GameStatus::Preparing);
+        let (ownerless_uuid, missing_owner_uuid) = (ownerless.uuid, missing_owner.uuid);
+        let game_repository = InMemoryGameRepository::new_with_games(vec![ownerless, missing_owner]);
+        let service = GameService::new(user_repository, game_repository);
+
+        let response = handle_get_games(&service, get_games_request_for_owner_tests(None, None)).expect("should succeed");
+
+        let owner_of = |uuid| {
+            response
+                .games
+                .iter()
+                .find(|g| g.game_uuid == uuid)
+                .expect("game")
+                .owner
+                .clone()
+        };
+        assert_eq!(owner_of(ownerless_uuid), None);
+        assert_eq!(owner_of(missing_owner_uuid), None);
+
+        let json = serde_json::to_string(&response).expect("serialize");
+        assert_eq!(json.matches("\"owner\":null").count(), 2, "json: {}", json);
     }
 
     #[test]

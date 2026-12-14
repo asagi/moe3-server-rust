@@ -20,6 +20,7 @@ pub(crate) use game_response::GameBoardPowerResponse;
 pub(crate) use game_response::GameBoardTerritoryResponse;
 pub(crate) use game_response::GameBoardUnitResponse;
 pub(crate) use game_response::GameListItem;
+pub(crate) use game_response::GameListItemOwner;
 pub(crate) use game_response::GameListItemRegulation;
 pub(crate) use game_response::GameLogMessage;
 pub(crate) use game_response::GameLogNotice;
