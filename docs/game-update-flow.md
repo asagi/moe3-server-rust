@@ -106,7 +106,7 @@ latest_phase.close(context)  ← フェイズ締め切り・次フェイズ生�
     ▼
 PhaseContext の結果を Game に反映
     ├─ 生成されたフェイズ列を game.phases に追加
-    ├─ game.is_draw / game.is_solo 更新
+    ├─ game.is_draw / game.is_solo 更新（Debrief 終了によるクローズでは勝敗を残すため更新しない）
     ├─ game.status 更新（InProgress / Finished / Closed）
     └─ game.next_update_at を計算・更新
     │

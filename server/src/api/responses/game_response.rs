@@ -184,6 +184,10 @@ pub(crate) struct GameListItem {
     pub is_private: bool,
     /// 卓主のプロフィール（卓主が見つからない場合は `None`）
     pub owner: Option<GameListItemOwner>,
+    /// 勝敗（`"solo"` か `"draw"`）。感想戦中・クローズ済み以外の卓は `None`
+    pub result: Option<String>,
+    /// 最後に遊んだシーズン（例: `"1905 年秋"`）。感想戦中・クローズ済み以外の卓は `None`
+    pub final_season: Option<String>,
 }
 
 ///

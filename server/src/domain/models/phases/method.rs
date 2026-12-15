@@ -277,6 +277,13 @@ impl Phase {
     }
 
     ///
+    /// 単独勝利に必要な補給都市数（`SUPPLY_CENTERS_FOR_SOLO`）以上を持つ国を返す
+    ///
+    pub(crate) fn solo_power(&self) -> Option<Power> {
+        Power::iter().find(|power| self.count_supply_centers(power) >= SUPPLY_CENTERS_FOR_SOLO)
+    }
+
+    ///
     /// 指定した国が現在保有するユニット数を取得する
     ///
     pub(crate) fn count_units(&self, power: &Power) -> usize {
@@ -540,12 +547,7 @@ impl PhaseCloseLogic for FallRetreatPhase {
 
     /// 制覇判定処理を実行する
     fn check_solo_condition(&self, current_phase: &Phase) -> bool {
-        for p in Power::iter() {
-            if current_phase.count_supply_centers(&p) >= SUPPLY_CENTERS_FOR_SOLO {
-                return true;
-            }
-        }
-        false
+        current_phase.solo_power().is_some()
     }
 
     /// 次フェイズを生成する

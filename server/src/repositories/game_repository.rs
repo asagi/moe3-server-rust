@@ -52,6 +52,10 @@ pub(crate) struct GameSummary {
     pub owner_user_uuid: Option<Uuid>,
     /// 鍵卓（キーワードが設定されている）かどうか
     pub is_private: bool,
+    /// 勝敗（`Solo` か `Draw`）。感想戦中・クローズ済み以外の卓は `None`
+    pub result: Option<GameStatus>,
+    /// 最後に遊んだシーズン（感想戦の直前のフェイズ）。感想戦中・クローズ済み以外の卓は `None`
+    pub final_season_label: Option<String>,
 }
 
 ///

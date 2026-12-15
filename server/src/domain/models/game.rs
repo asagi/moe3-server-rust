@@ -37,6 +37,28 @@ pub(crate) enum GameStatus {
     Closed,
 }
 
+impl GameStatus {
+    /// 卓が終わっている（感想戦中かクローズ済み）かどうかを返す
+    pub(crate) fn is_ended(self) -> bool {
+        matches!(self, Self::Solo | Self::Draw | Self::Closed)
+    }
+
+    ///
+    /// 終わった卓の勝敗（`Solo` か `Draw`）を返す
+    ///
+    /// 感想戦中（`Solo` / `Draw`）はステータスそのもの、クローズ済みは勝敗のフラグから求める。
+    /// 感想戦中・クローズ済み以外と、勝敗のフラグがないクローズ済みは `None` を返す。
+    ///
+    pub(crate) fn result(self, is_solo: bool, is_draw: bool) -> Option<Self> {
+        match self {
+            Self::Solo | Self::Draw => Some(self),
+            Self::Closed if is_solo => Some(Self::Solo),
+            Self::Closed if is_draw => Some(Self::Draw),
+            _ => None,
+        }
+    }
+}
+
 ///
 /// 卓の構造体
 ///
@@ -74,14 +96,48 @@ impl Game {
             return "ready".to_string();
         };
 
-        match current_phase.kind {
+        Self::turn_of_phase(current_phase)
+    }
+
+    /// フェイズからターン文字列を返す（例: ready, 1901s, 1901f, debrief）
+    fn turn_of_phase(phase: &Phase) -> String {
+        match phase.kind {
             PhaseKind::Ready(_) => "ready".to_string(),
-            PhaseKind::SpringMain(_) | PhaseKind::SpringRetreat(_) => format!("{}s", current_phase.year),
+            PhaseKind::SpringMain(_) | PhaseKind::SpringRetreat(_) => format!("{}s", phase.year),
             PhaseKind::FallMain(_) | PhaseKind::FallRetreat(_) | PhaseKind::Adjustment(_) => {
-                format!("{}f", current_phase.year)
+                format!("{}f", phase.year)
             }
             PhaseKind::Debrief(_) => "debrief".to_string(),
         }
+    }
+
+    ///
+    /// 終わった卓の勝敗（`Solo` か `Draw`）を返す
+    ///
+    /// 感想戦中の卓はステータスそのもの、クローズ済みの卓は保存している勝敗のフラグから求める。
+    /// 感想戦中・クローズ済み以外の卓と、勝敗のフラグがない卓は `None` を返す。
+    ///
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn result(&self) -> Option<GameStatus> {
+        self.status.result(self.is_solo, self.is_draw)
+    }
+
+    ///
+    /// 終わった卓の最後に遊んだシーズン（感想戦の直前のフェイズのシーズン）を日本語表記で返す
+    ///
+    /// 感想戦中・クローズ済み以外の卓は `None` を返す。
+    ///
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn final_season_label(&self) -> Option<String> {
+        if !self.status.is_ended() {
+            return None;
+        }
+        let final_phase = self
+            .phases
+            .iter()
+            .rev()
+            .find(|phase| !matches!(phase.kind, PhaseKind::Debrief(_)))?;
+        Self::season_label_from_turn(&Self::turn_of_phase(final_phase))
     }
 
     /// ターン文字列から日本語シーズン表記を返す（例: 1901s -> 1901 年春）
@@ -313,6 +369,73 @@ mod tests {
             is_solo: false,
             next_update_at: None,
         }
+    }
+
+    fn normal_regulation() -> Regulation {
+        Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Normal,
+            valid_date(),
+            21,
+        )
+        .expect("valid regulation")
+    }
+
+    /// 進行中の卓は勝敗も最終シーズンも返さない
+    #[test]
+    fn result_and_final_season_label_are_none_for_in_progress_game() {
+        let mut game = sample_game(normal_regulation());
+        game.status = GameStatus::InProgress;
+        game.phases = vec![Phase::new_ready(), Phase::new_spring_main(1901, 1)];
+
+        assert_eq!(game.result(), None);
+        assert_eq!(game.final_season_label(), None);
+    }
+
+    /// 感想戦中の卓はステータスを勝敗とし、感想戦の直前のシーズンを返す
+    #[test]
+    fn result_and_final_season_label_for_debrief_game() {
+        let mut game = sample_game(normal_regulation());
+        game.phases = vec![Phase::new_fall_main(1905, 9), Phase::new_debrief(1905, 10)];
+
+        game.status = GameStatus::Solo;
+        assert_eq!(game.result(), Some(GameStatus::Solo));
+        assert_eq!(game.final_season_label(), Some("1905 年秋".to_string()));
+
+        game.status = GameStatus::Draw;
+        assert_eq!(game.result(), Some(GameStatus::Draw));
+    }
+
+    /// クローズ済みの卓は勝敗のフラグから勝敗を返す
+    #[test]
+    fn result_for_closed_game_uses_flags() {
+        let mut game = sample_game(normal_regulation());
+        game.status = GameStatus::Closed;
+        game.phases = vec![Phase::new_spring_retreat(1904, 8), Phase::new_debrief(1904, 9)];
+
+        game.is_solo = true;
+        assert_eq!(game.result(), Some(GameStatus::Solo));
+
+        game.is_solo = false;
+        game.is_draw = true;
+        assert_eq!(game.result(), Some(GameStatus::Draw));
+
+        game.is_draw = false;
+        assert_eq!(game.result(), None);
+
+        assert_eq!(game.final_season_label(), Some("1904 年春".to_string()));
+    }
+
+    /// 中止の卓は勝敗も最終シーズンも返さない
+    #[test]
+    fn result_and_final_season_label_are_none_for_aborted_game() {
+        let mut game = sample_game(normal_regulation());
+        game.status = GameStatus::Aborted;
+        game.is_draw = true;
+
+        assert_eq!(game.result(), None);
+        assert_eq!(game.final_season_label(), None);
     }
 
     #[test]
