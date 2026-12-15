@@ -153,6 +153,7 @@ impl SqliteGameRepository {
         self.add_games_daily_update_minutes_column()?;
         self.migrate_ready_phase_initial_territories()?;
         self.migrate_release_eliminated_power_territories()?;
+        self.migrate_closed_game_results()?;
 
         Ok(())
     }
@@ -383,6 +384,66 @@ impl SqliteGameRepository {
                         params![Self::serialize_territories(&phase.territories), now, phase_id],
                     )
                     .map_err(|error| RepositoryError::Unavailable(format!("update phase territories: {}", error)))?;
+            }
+
+            Ok(())
+        })
+    }
+
+    /// クローズ済みの卓の勝敗を埋める移行処理の名前
+    const MIGRATION_CLOSED_GAME_RESULTS: &'static str = "20261215_01_closed_game_results";
+
+    ///
+    /// 勝敗のフラグが消えたクローズ済みの卓に、最終盤面から勝敗を埋める（1 回だけ実行する）
+    ///
+    /// - 以前の進行処理は感想戦の終了（クローズ）で `is_solo` / `is_draw` を消していたため、その卓を直す。
+    /// - 最新フェイズ（感想戦。直前のフェイズの盤面を引き継ぐ）で、単独勝利に必要な補給都市数以上を
+    ///   持つ国があれば単独勝利、なければ引き分けとする。
+    /// - すでに勝敗のフラグがある卓は変更しない。
+    ///
+    fn migrate_closed_game_results(&self) -> Result<(), RepositoryError> {
+        self.run_migration_once(Self::MIGRATION_CLOSED_GAME_RESULTS, |transaction, now| {
+            let rows: Vec<(String, i32, i32, String, String)> = {
+                let mut statement = transaction
+                    .prepare(
+                        r#"
+                        SELECT g.uuid, p.phase_index, p.phase_year, p.phase_kind, p.territories
+                        FROM games g
+                        JOIN game_phases p
+                            ON p.game_uuid = g.uuid
+                            AND p.phase_index = (SELECT MAX(phase_index) FROM game_phases WHERE game_uuid = g.uuid)
+                        WHERE g.status = 'closed' AND g.is_solo = 0 AND g.is_draw = 0
+                        "#,
+                    )
+                    .map_err(|error| RepositoryError::Unavailable(format!("prepare closed games query: {}", error)))?;
+                statement
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                    })
+                    .map_err(|error| RepositoryError::Unavailable(format!("query closed games: {}", error)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| RepositoryError::Unavailable(format!("collect closed games: {}", error)))?
+            };
+
+            for (game_uuid, index, year, kind_text, territories_text) in rows {
+                let phase = Phase {
+                    game_number: None,
+                    index,
+                    year,
+                    orders: Vec::new(),
+                    units: Vec::new(),
+                    territories: Self::deserialize_territories(&territories_text)?,
+                    standoff_codes: Vec::new(),
+                    kind: Self::deserialize_phase_kind(&kind_text)?,
+                };
+                let is_solo = phase.solo_power().is_some();
+
+                transaction
+                    .execute(
+                        "UPDATE games SET is_solo = ?1, is_draw = ?2, updated_at = ?3 WHERE uuid = ?4",
+                        params![is_solo as i32, !is_solo as i32, now, game_uuid],
+                    )
+                    .map_err(|error| RepositoryError::Unavailable(format!("update closed game result: {}", error)))?;
             }
 
             Ok(())
@@ -938,6 +999,10 @@ impl SqliteGameRepository {
             last_phase_year: Option<i32>,
             owner_user_uuid: Option<String>,
             is_private: bool,
+            is_solo: bool,
+            is_draw: bool,
+            final_phase_kind: Option<String>,
+            final_phase_year: Option<i32>,
         }
 
         let rows: Vec<SummaryRow> = {
@@ -961,6 +1026,10 @@ impl SqliteGameRepository {
                     last_phase_year: row.get(11)?,
                     owner_user_uuid: row.get(12)?,
                     is_private: row.get(13)?,
+                    is_solo: row.get(14)?,
+                    is_draw: row.get(15)?,
+                    final_phase_kind: row.get(16)?,
+                    final_phase_year: row.get(17)?,
                 })
             })
             .map_err(|error| RepositoryError::Unavailable(format!("query load summaries: {}", error)))?
@@ -995,16 +1064,26 @@ impl SqliteGameRepository {
                 .transpose()
                 .map_err(|error| RepositoryError::Unavailable(format!("parse owner user uuid: {}", error)))?;
 
+            let status = Self::status_from_str(&row.status)?;
+            let result = status.result(row.is_solo, row.is_draw);
+            let final_season_label = if status.is_ended() {
+                Self::season_label_from_last_phase(row.final_phase_kind.as_deref(), row.final_phase_year)?
+            } else {
+                None
+            };
+
             summaries.push(GameSummary {
                 uuid,
                 game_number: row.game_number,
-                status: Self::status_from_str(&row.status)?,
+                status,
                 next_update_at,
                 regulation,
                 player_count: row.player_count as u64,
                 season_label,
                 owner_user_uuid,
                 is_private: row.is_private,
+                result,
+                final_season_label,
             });
         }
 
@@ -1580,11 +1659,20 @@ impl GameRepository for SqliteGameRepository {
                 lp.phase_year AS last_phase_year,
                 (SELECT user_uuid FROM game_players WHERE game_uuid = g.uuid AND is_owner != 0 ORDER BY id ASC LIMIT 1)
                     AS owner_user_uuid,
-                g.keyword IS NOT NULL AS is_private
+                g.keyword IS NOT NULL AS is_private,
+                g.is_solo, g.is_draw,
+                fp.phase_kind AS final_phase_kind,
+                fp.phase_year AS final_phase_year
             FROM games g
             LEFT JOIN game_phases AS lp
                 ON lp.game_uuid = g.uuid
                 AND lp.phase_index = (SELECT MAX(phase_index) FROM game_phases WHERE game_uuid = g.uuid)
+            LEFT JOIN game_phases AS fp
+                ON fp.game_uuid = g.uuid
+                AND fp.phase_index = (
+                    SELECT MAX(phase_index) FROM game_phases
+                    WHERE game_uuid = g.uuid AND json_extract(phase_kind, '$.kind') <> 'debrief'
+                )
             {}
             ORDER BY {}
             LIMIT ?1 OFFSET ?2
@@ -1646,11 +1734,20 @@ impl GameRepository for SqliteGameRepository {
                 lp.phase_year AS last_phase_year,
                 (SELECT user_uuid FROM game_players WHERE game_uuid = g.uuid AND is_owner != 0 ORDER BY id ASC LIMIT 1)
                     AS owner_user_uuid,
-                g.keyword IS NOT NULL AS is_private
+                g.keyword IS NOT NULL AS is_private,
+                g.is_solo, g.is_draw,
+                fp.phase_kind AS final_phase_kind,
+                fp.phase_year AS final_phase_year
             FROM games g
             LEFT JOIN game_phases AS lp
                 ON lp.game_uuid = g.uuid
                 AND lp.phase_index = (SELECT MAX(phase_index) FROM game_phases WHERE game_uuid = g.uuid)
+            LEFT JOIN game_phases AS fp
+                ON fp.game_uuid = g.uuid
+                AND fp.phase_index = (
+                    SELECT MAX(phase_index) FROM game_phases
+                    WHERE game_uuid = g.uuid AND json_extract(phase_kind, '$.kind') <> 'debrief'
+                )
             WHERE EXISTS (
                 SELECT 1 FROM game_players WHERE game_uuid = g.uuid AND user_uuid = ?1
             )
@@ -2659,6 +2756,93 @@ mod transaction_tests {
         assert_eq!(total, 3);
     }
 
+    /// 指定したフェイズを最後に持つ卓を作る
+    fn sample_game_with_phases(owner_uuid: uuid::Uuid, status: GameStatus, phases: Vec<Phase>) -> Game {
+        let mut game = sample_game(uuid::Uuid::now_v7(), owner_uuid, status);
+        game.phases = phases;
+        game
+    }
+
+    #[test]
+    fn find_paginated_returns_result_and_final_season_for_ended_games() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+        let owner = uuid::Uuid::now_v7();
+
+        let in_progress = sample_game_with_phases(
+            owner,
+            GameStatus::InProgress,
+            vec![Phase::new_ready(), Phase::new_spring_main(1900, 0)],
+        );
+        // 春の撤退で終わった感想戦中の卓（単独勝利）
+        let solo = sample_game_with_phases(
+            owner,
+            GameStatus::Solo,
+            vec![Phase::new_spring_retreat(1903, 6), Phase::new_debrief(1903, 7)],
+        );
+        // 秋のメインで終わった感想戦中の卓（引き分け）
+        let draw = sample_game_with_phases(
+            owner,
+            GameStatus::Draw,
+            vec![Phase::new_fall_main(1904, 8), Phase::new_debrief(1904, 9)],
+        );
+        // 秋の撤退で単独勝利してクローズした卓
+        let mut closed_solo = sample_game_with_phases(
+            owner,
+            GameStatus::Closed,
+            vec![Phase::new_fall_retreat(1905, 10), Phase::new_debrief(1905, 11)],
+        );
+        closed_solo.is_solo = true;
+        // 調整で引き分けてクローズした卓
+        let mut closed_draw = sample_game_with_phases(
+            owner,
+            GameStatus::Closed,
+            vec![Phase::new_adjustment(1906, 12), Phase::new_debrief(1906, 13)],
+        );
+        closed_draw.is_draw = true;
+        let mut aborted = sample_game_with_phases(owner, GameStatus::Aborted, vec![Phase::new_ready()]);
+        aborted.is_draw = true;
+
+        for game in [&in_progress, &solo, &draw, &closed_solo, &closed_draw, &aborted] {
+            repository.insert(NewGame { game: game.clone() }).expect("insert");
+        }
+
+        let (active, _) = repository
+            .find_paginated_by_status(GameStatusFilter::Active, 1, 20)
+            .expect("active");
+        let (closed, _) = repository
+            .find_paginated_by_status(GameStatusFilter::Closed, 1, 20)
+            .expect("closed");
+        let (aborted_list, _) = repository
+            .find_paginated_by_status(GameStatusFilter::Aborted, 1, 20)
+            .expect("aborted");
+        let (by_user, _) = repository.find_paginated_by_user_uuid(owner, None, 1, 20).expect("by user");
+
+        let by_status: Vec<GameSummary> = active.into_iter().chain(closed).chain(aborted_list).collect();
+        for summaries in [by_status, by_user] {
+            assert_eq!(summaries.len(), 6);
+            let of = |uuid| {
+                let summary = summaries.iter().find(|s| s.uuid == uuid).expect("summary");
+                (
+                    summary.result,
+                    summary.final_season_label.clone(),
+                    summary.season_label.clone(),
+                )
+            };
+            assert_eq!(of(in_progress.uuid), (None, None, Some("1901 年春".to_string())));
+            assert_eq!(of(solo.uuid), (Some(GameStatus::Solo), Some("1903 年春".to_string()), None));
+            assert_eq!(of(draw.uuid), (Some(GameStatus::Draw), Some("1904 年秋".to_string()), None));
+            assert_eq!(
+                of(closed_solo.uuid),
+                (Some(GameStatus::Solo), Some("1905 年秋".to_string()), None)
+            );
+            assert_eq!(
+                of(closed_draw.uuid),
+                (Some(GameStatus::Draw), Some("1906 年秋".to_string()), None)
+            );
+            assert_eq!(of(aborted.uuid), (None, None, None));
+        }
+    }
+
     #[test]
     fn find_paginated_by_status_paginates_correctly() {
         let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
@@ -3141,5 +3325,75 @@ mod migration_tests {
 
         rerun_release_migration(&repository);
         assert!(find(&repository, uuid).phases[0].territories.is_empty());
+    }
+
+    /// クローズ済みの卓の勝敗を埋める移行処理を未実行の状態に戻してから再実行する
+    fn rerun_closed_game_results_migration(repository: &SqliteGameRepository) {
+        repository
+            .connection
+            .lock()
+            .expect("lock")
+            .execute(
+                "DELETE FROM schema_migrations WHERE name = ?1",
+                params![SqliteGameRepository::MIGRATION_CLOSED_GAME_RESULTS],
+            )
+            .expect("reset schema_migrations");
+        repository.migrate_closed_game_results().expect("migration should succeed");
+    }
+
+    /// フランスが補給都市 18 か所を持つ盤面の占領情報
+    fn solo_territories() -> Vec<Territory> {
+        [
+            "par", "mar", "bre", "bel", "hol", "den", "nwy", "swe", "spa", "por", "tun", "ser", "rum", "bul", "gre", "ber",
+            "mun", "kie",
+        ]
+        .into_iter()
+        .map(|code| Territory::new(Power::France, code))
+        .collect()
+    }
+
+    #[test]
+    fn closed_game_results_migration_fills_result_from_final_board() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+
+        let final_phases = |territories: Vec<Territory>| {
+            vec![
+                phase_with(Phase::new_fall_retreat(1905, 9), Vec::new(), territories.clone()),
+                phase_with(Phase::new_debrief(1905, 10), Vec::new(), territories),
+            ]
+        };
+
+        // 単独勝利で終わってクローズした卓（勝敗のフラグが消えている）
+        let mut solo = sample_game(final_phases(solo_territories()));
+        solo.status = GameStatus::Closed;
+        // 引き分けで終わってクローズした卓（勝敗のフラグが消えている）
+        let mut draw = sample_game(final_phases(vec![Territory::new(Power::France, "par")]));
+        draw.status = GameStatus::Closed;
+        // すでに勝敗のフラグがある卓は変更しない
+        let mut flagged = sample_game(final_phases(solo_territories()));
+        flagged.status = GameStatus::Closed;
+        flagged.is_draw = true;
+        // 感想戦中の卓は変更しない
+        let mut debrief = sample_game(final_phases(solo_territories()));
+        debrief.status = GameStatus::Draw;
+        // 中止の卓は変更しない
+        let mut aborted = sample_game(vec![Phase::new_ready()]);
+        aborted.status = GameStatus::Aborted;
+
+        for game in [&solo, &draw, &flagged, &debrief, &aborted] {
+            repository.insert(NewGame { game: game.clone() }).expect("insert");
+        }
+
+        rerun_closed_game_results_migration(&repository);
+
+        let flags = |uuid| {
+            let game = find(&repository, uuid);
+            (game.is_solo, game.is_draw)
+        };
+        assert_eq!(flags(solo.uuid), (true, false));
+        assert_eq!(flags(draw.uuid), (false, true));
+        assert_eq!(flags(flagged.uuid), (false, true));
+        assert_eq!(flags(debrief.uuid), (false, false));
+        assert_eq!(flags(aborted.uuid), (false, false));
     }
 }

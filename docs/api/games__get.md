@@ -8,6 +8,7 @@
 - ユーザー指定検索は、指定ユーザーがプレイヤーとして参加している卓を返す（`status` を併用するとステータスでも絞り込む）
 - ステータス指定検索でも `Authorization` を付与すると、各卓の `is_owner` にリクエスト者が卓主かどうかが反映される
 - 各卓に卓主のプロフィール（`owner`）を付ける。検索モード・認証の有無・卓のステータスにかかわらず返す
+- 終わった卓（感想戦中・クローズ済み）には勝敗（`result`）と最後に遊んだシーズン（`final_season`）を付ける。検索モード・認証の有無にかかわらず返す
 
 ## HTTP
 
@@ -109,10 +110,33 @@ Authorization: Bearer <access_token>
       "owner": {
         "username": "asagi",
         "global_name": "あさぎ"
-      }
+      },
+      "result": null,
+      "final_season": null
+    },
+    {
+      "game_uuid": "yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy",
+      "game_number": 29,
+      "status": "closed",
+      "season": null,
+      "next_update_at": null,
+      "regulation": {
+        "face_type": "flags",
+        "progress_mode": "scheduled",
+        "duration_type": "normal"
+      },
+      "player_count": 7,
+      "is_owner": false,
+      "is_private": false,
+      "owner": {
+        "username": "asagi",
+        "global_name": "あさぎ"
+      },
+      "result": "draw",
+      "final_season": "1905 年秋"
     }
   ],
-  "total": 1,
+  "total": 2,
   "page": 1,
   "per_page": 20
 }
@@ -127,13 +151,18 @@ Authorization: Bearer <access_token>
 | `game_uuid`      | `string`         | 卓の UUID                                            |
 | `game_number`    | `number \| null` | 卓番号（採番前は `null`）                            |
 | `status`         | `string`         | 卓のステータス（下表参照）                           |
-| `season`         | `string \| null` | 現在のシーズン（例: `"1901 年春"`）。開始前は `null` |
+| `season`         | `string \| null` | 現在のシーズン（例: `"1901 年春"`）。開始前・感想戦中・クローズ済みは `null` |
 | `next_update_at` | `string \| null` | 次回更新日時（JST、`"YYYY-MM-DD HH:mm"` 形式）       |
 | `regulation`     | `object`         | レギュレーション情報                                 |
 | `player_count`   | `number`         | 現在の参加人数                                       |
 | `is_owner`       | `boolean`        | リクエスト者がその卓の卓主か（未認証時は `false`）   |
 | `is_private`     | `boolean`        | 鍵卓か（[卓情報取得 API](./games-game-uuid__get.md) の `is_private` と同じ値）。鍵（キーワード）そのものは返さない |
 | `owner`          | `object \| null` | 卓主のプロフィール（下表参照）。卓主が見つからない場合は `null` |
+| `result`         | `"solo" \| "draw" \| null` | 勝敗（`solo`: 単独勝利、`draw`: 引き分け）。感想戦中（`status` が `solo` / `draw`）とクローズ済み（`closed`）の卓だけ。それ以外は `null` |
+| `final_season`   | `string \| null` | 最後に遊んだシーズン（感想戦の直前のフェイズのシーズン。例: `"1905 年秋"`）。`result` と同じく、感想戦中とクローズ済みの卓だけ。それ以外は `null` |
+
+- 感想戦中の卓の `result` は `status` と同じ値になる。クローズ済みの卓は `status` が `closed` になるため、勝敗は `result` で判断する
+- `final_season` の書式は `season` と同じ。春のメイン・撤退で終わった卓は `"<年> 年春"`、秋のメイン・撤退・調整で終わった卓は `"<年> 年秋"`
 
 #### `owner` フィールド
 

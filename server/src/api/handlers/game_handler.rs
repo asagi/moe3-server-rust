@@ -1442,6 +1442,21 @@ where
 }
 
 ///
+/// 卓のステータスを API の文字列表現に変換する
+///
+fn game_status_str(status: GameStatus) -> &'static str {
+    match status {
+        GameStatus::Preparing => "preparing",
+        GameStatus::Ready => "ready",
+        GameStatus::InProgress => "in_progress",
+        GameStatus::Solo => "solo",
+        GameStatus::Draw => "draw",
+        GameStatus::Aborted => "aborted",
+        GameStatus::Closed => "closed",
+    }
+}
+
+///
 /// 卓一覧の各卓の卓主のプロフィールを引く
 ///
 /// 同じ卓主の卓が複数あっても 1 回だけ引く。`users` にいない卓主は `None` にする。
@@ -1518,15 +1533,7 @@ where
                 jst_dt.format("%Y-%m-%d %H:%M").to_string()
             });
 
-            let status = match game.status {
-                GameStatus::Preparing => "preparing",
-                GameStatus::Ready => "ready",
-                GameStatus::InProgress => "in_progress",
-                GameStatus::Solo => "solo",
-                GameStatus::Draw => "draw",
-                GameStatus::Aborted => "aborted",
-                GameStatus::Closed => "closed",
-            };
+            let status = game_status_str(game.status);
 
             let face_type = match game.regulation.face_type {
                 FaceType::Girls => "girls",
@@ -1558,6 +1565,8 @@ where
                 is_owner: viewer_user_uuid.is_some() && game.owner_user_uuid == viewer_user_uuid,
                 is_private: game.is_private,
                 owner: game.owner_user_uuid.and_then(|uuid| owners.get(&uuid).cloned().flatten()),
+                result: game.result.map(|result| game_status_str(result).to_string()),
+                final_season: game.final_season_label.clone(),
             }
         })
         .collect();
@@ -1682,15 +1691,7 @@ where
             })
             .collect::<Result<Vec<_>, super::GetGameHandlerError>>()?;
 
-    let status = match game.status {
-        GameStatus::Preparing => "preparing",
-        GameStatus::Ready => "ready",
-        GameStatus::InProgress => "in_progress",
-        GameStatus::Solo => "solo",
-        GameStatus::Draw => "draw",
-        GameStatus::Aborted => "aborted",
-        GameStatus::Closed => "closed",
-    };
+    let status = game_status_str(game.status);
 
     let face_type = match game.regulation.face_type {
         FaceType::Girls => "girls",
@@ -2821,6 +2822,8 @@ mod tests {
             season_label: game.current_season_label(),
             owner_user_uuid: game.players.iter().find(|p| p.is_owner).map(|p| p.user_uuid),
             is_private: game.keyword.is_some(),
+            result: game.result(),
+            final_season_label: game.final_season_label(),
         }
     }
 
@@ -5459,6 +5462,86 @@ mod tests {
 
         let json = serde_json::to_string(&response).expect("serialize");
         assert_eq!(json.matches("\"owner\":null").count(), 2, "json: {}", json);
+    }
+
+    #[test]
+    fn handle_get_games_returns_result_and_final_season() {
+        let alice_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![user_record_for_is_owner_tests(1, alice_uuid, "alice")]);
+
+        let ended = |status: GameStatus, phases: Vec<Phase>| {
+            let mut game = build_game_for_get_games_tests(uuid::Uuid::now_v7(), alice_uuid, status);
+            game.phases = phases;
+            game
+        };
+        let in_progress = ended(GameStatus::InProgress, vec![Phase::new_spring_main(1900, 0)]);
+        let solo = ended(
+            GameStatus::Solo,
+            vec![Phase::new_fall_retreat(1905, 9), Phase::new_debrief(1905, 10)],
+        );
+        let mut closed_solo = ended(
+            GameStatus::Closed,
+            vec![Phase::new_spring_retreat(1904, 7), Phase::new_debrief(1904, 8)],
+        );
+        closed_solo.is_solo = true;
+        let mut closed_draw = ended(
+            GameStatus::Closed,
+            vec![Phase::new_adjustment(1906, 11), Phase::new_debrief(1906, 12)],
+        );
+        closed_draw.is_draw = true;
+        let mut aborted = ended(GameStatus::Aborted, vec![Phase::new_ready()]);
+        aborted.is_draw = true;
+        let uuids = [in_progress.uuid, solo.uuid, closed_solo.uuid, closed_draw.uuid, aborted.uuid];
+        let game_repository = InMemoryGameRepository::new_with_games(vec![in_progress, solo, closed_solo, closed_draw, aborted]);
+        let service = GameService::new(user_repository, game_repository);
+
+        let request = |status: &str, user: Option<&str>| GetGamesRequest {
+            authorization: user.map(|_| "Bearer token-alice".to_string()),
+            status: Some(status.to_string()),
+            user: user.map(|s| s.to_string()),
+            page: 1,
+            per_page: 20,
+        };
+        // ステータス指定検索とユーザー指定検索のどちらでも返す
+        let mut games = Vec::new();
+        for status in ["active", "closed", "aborted"] {
+            games.extend(
+                handle_get_games(&service, request(status, None))
+                    .expect("should succeed")
+                    .games,
+            );
+        }
+        let by_user = handle_get_games(&service, request("closed", Some("1001")))
+            .expect("should succeed")
+            .games;
+        assert_eq!(by_user.len(), 3);
+
+        let of = |games: &[GameListItem], uuid| {
+            let game = games.iter().find(|g| g.game_uuid == uuid).expect("game").clone();
+            (game.status, game.result, game.final_season)
+        };
+        let s = |text: &str| Some(text.to_string());
+        let expected = [
+            ("in_progress".to_string(), None, None),
+            ("solo".to_string(), s("solo"), s("1905 年秋")),
+            ("closed".to_string(), s("solo"), s("1904 年春")),
+            ("closed".to_string(), s("draw"), s("1906 年秋")),
+            ("aborted".to_string(), None, None),
+        ];
+        for (uuid, expected) in uuids.iter().zip(expected.iter()) {
+            assert_eq!(&of(&games, *uuid), expected);
+        }
+        for (uuid, expected) in uuids[1..4].iter().zip(expected[1..4].iter()) {
+            assert_eq!(&of(&by_user, *uuid), expected);
+        }
+
+        let json = serde_json::to_string(&games).expect("serialize");
+        assert!(
+            json.contains("\"result\":\"draw\",\"final_season\":\"1906 年秋\""),
+            "json: {}",
+            json
+        );
+        assert!(json.contains("\"result\":null,\"final_season\":null"), "json: {}", json);
     }
 
     #[test]

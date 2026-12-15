@@ -1680,6 +1680,8 @@ mod tests {
             season_label: game.current_season_label(),
             owner_user_uuid: game.players.iter().find(|p| p.is_owner).map(|p| p.user_uuid),
             is_private: game.keyword.is_some(),
+            result: game.result(),
+            final_season_label: game.final_season_label(),
         }
     }
 

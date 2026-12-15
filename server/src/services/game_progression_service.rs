@@ -47,7 +47,6 @@ type ProgressGamesResult = (
     Vec<ClosedMessage>,
 );
 type ProgressGameResult = (bool, bool, Option<StartedSeason>, Option<super::Power>, bool, bool);
-const SOLO_SUPPLY_CENTER_THRESHOLD: usize = 18;
 
 /// 卓進行サービスの構造体の実装
 impl<U, G> GameProgressionService<U, G>
@@ -191,8 +190,11 @@ where
         for phase in context.phases().iter() {
             game.phases.push(phase.clone());
         }
-        game.is_draw = context.is_draw();
-        game.is_solo = context.is_solo();
+        // 感想戦の終了（クローズ）では勝敗を残す（新しい PhaseContext には勝敗が入っていないため）
+        if !is_debrief_closed {
+            game.is_draw = context.is_draw();
+            game.is_solo = context.is_solo();
+        }
         game.status = if is_debrief_closed {
             GameStatus::Closed
         } else if is_finished {
@@ -217,9 +219,7 @@ where
         };
 
         let solo_power = if game.is_solo && !is_debrief_closed {
-            game.phases.last().and_then(|phase| {
-                super::Power::iter().find(|power| phase.count_supply_centers(power) >= SOLO_SUPPLY_CENTER_THRESHOLD)
-            })
+            game.phases.last().and_then(|phase| phase.solo_power())
         } else {
             None
         };
@@ -1273,6 +1273,32 @@ mod tests {
             updated.phases.last().expect("phase should exist").kind,
             crate::domain::PhaseKind::Debrief(_)
         ));
+    }
+
+    /// 感想戦が終わってクローズしても、勝敗（単独勝利・引き分け）を残す
+    #[test]
+    fn progress_games_keeps_result_when_debrief_closes() {
+        for (is_solo, status) in [(true, GameStatus::Solo), (false, GameStatus::Draw)] {
+            let past = chrono::Utc::now().naive_utc() - chrono::Duration::minutes(1);
+
+            let mut game = sample_game(Some(past));
+            game.phases = vec![Phase::new_fall_main(1905, 0), Phase::new_debrief(1905, 1)];
+            game.status = status;
+            game.is_solo = is_solo;
+            game.is_draw = !is_solo;
+
+            let users = InMemoryUserRepository::new(vec![user_for(&game, Power::France, chrono::Utc::now())]);
+            let repository = InMemoryGameRepository::new(vec![game]);
+            let service = GameProgressionService::new(users, repository.clone());
+
+            service.progress_games().expect("progress should succeed");
+
+            let updated = repository.updated_first().expect("updated game should exist");
+            assert_eq!(updated.status, GameStatus::Closed);
+            assert_eq!(updated.is_solo, is_solo);
+            assert_eq!(updated.is_draw, !is_solo);
+            assert_eq!(updated.next_update_at, None);
+        }
     }
 
     #[test]
