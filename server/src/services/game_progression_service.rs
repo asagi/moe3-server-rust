@@ -689,6 +689,10 @@ mod tests {
             Ok(())
         }
 
+        fn update_comment(&self, _game_uuid: uuid::Uuid, _comment: Option<&str>) -> Result<(), RepositoryError> {
+            Err(RepositoryError::Unavailable("not used".to_string()))
+        }
+
         fn add_player(
             &self,
             _game_uuid: uuid::Uuid,
@@ -811,6 +815,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: owner_uuid,

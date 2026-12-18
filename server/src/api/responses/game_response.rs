@@ -35,6 +35,8 @@ pub(crate) struct GetGameResponseGame {
     pub start_at: String,
     pub players: Vec<GetGameResponsePlayer>,
     pub is_joined: bool,
+    /// 卓主が書く募集情報のコメント。未記入は `None`
+    pub comment: Option<String>,
 }
 
 ///
@@ -78,6 +80,15 @@ pub(crate) struct JoinGameResponse {
     pub game_uuid: Uuid,
     pub user_uuid: Uuid,
     pub requested_power: Option<String>,
+}
+
+///
+/// 卓のコメント設定レスポンスの構造体
+///
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct SetCommentResponse {
+    pub game_uuid: Uuid,
+    pub comment: Option<String>,
 }
 
 ///

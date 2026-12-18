@@ -51,6 +51,13 @@ use super::Power;
 use super::ProgressMode;
 use super::Regulation;
 use super::RepositoryError;
+use super::SetCommentCommand;
+use super::SetCommentError;
+use super::SetCommentHandlerError;
+use super::SetCommentRequest;
+use super::SetCommentRequestBody;
+use super::SetCommentRequestValidationError;
+use super::SetCommentResponse;
 use super::SetDrawProposalCommand;
 use super::SetDrawProposalError;
 use super::SetDrawProposalHandlerError;
@@ -138,6 +145,7 @@ where
         first_period_hour: body.first_period_hour,
         requested_power: body.requested_power,
         keyword: body.keyword,
+        comment: body.comment,
     };
 
     let state_clone = state.clone();
@@ -190,6 +198,9 @@ where
     let keyword = parse_keyword(request.keyword.as_deref(), || {
         invalid_request(CreateGameRequestValidationError::InvalidKeyword)
     })?;
+    let comment = parse_comment(request.comment.as_deref(), || {
+        invalid_request(CreateGameRequestValidationError::CommentTooLong)
+    })?;
     let access_token = request.authorization.trim().trim_start_matches("Bearer ").trim().to_string();
 
     let result = service
@@ -198,6 +209,7 @@ where
             regulation,
             requested_power,
             keyword,
+            comment,
         })
         .map_err(CreateGameHandlerError::Service)?;
 
@@ -276,6 +288,30 @@ where
         return Ok(None);
     }
     if !trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(err());
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// 卓のコメントの最大文字数（Unicode のコードポイント数）
+pub(crate) const MAX_COMMENT_CHARS: usize = 500;
+
+/// 卓のコメントの前後の空白・改行を落とし、長さを確かめる。
+///
+/// 省略・空白だけは `None`。落としたあとが `MAX_COMMENT_CHARS` 文字を超えるとエラー。
+/// 中の改行はそのまま残し、HTML のエスケープなどはしない。
+fn parse_comment<E, F>(value: Option<&str>, err: F) -> Result<Option<String>, E>
+where
+    F: Fn() -> E,
+{
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_COMMENT_CHARS {
         return Err(err());
     }
     Ok(Some(trimmed.to_string()))
@@ -438,6 +474,100 @@ where
         game_uuid: result.game.uuid,
         user_uuid: result.user_uuid,
         requested_power: result.requested_power.map(|power| power.to_string()),
+    })
+}
+
+///
+/// 卓のコメント設定リクエスト Axum ハンドラ関数
+///
+pub(crate) async fn put_admin_games_comment<U, G, D>(
+    State(state): State<AppState<U, G, D>>,
+    Path(game_uuid_str): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<SetCommentRequestBody>,
+) -> impl IntoResponse
+where
+    U: UserRepository + Send + Sync + 'static,
+    G: GameRepository + Send + Sync + 'static,
+    D: DiscordIdentityProvider + Send + Sync + 'static,
+{
+    let game_uuid = match game_uuid_str.parse::<Uuid>() {
+        Ok(uuid) => uuid,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(
+                    SetCommentHandlerError::InvalidRequest(SetCommentRequestValidationError::InvalidGameUuid)
+                        .to_api_error_response(),
+                ),
+            )
+                .into_response();
+        }
+    };
+
+    let authorization = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    let request = SetCommentRequest {
+        authorization,
+        game_uuid,
+        comment: body.comment,
+    };
+
+    let state_clone = state.clone();
+
+    let _game_update_guard = state.game_update_lock.lock().await;
+    let result = tokio::task::spawn_blocking(move || match handle_set_comment(&state_clone.game_service, request) {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
+        Err(error) => {
+            let status = match &error {
+                SetCommentHandlerError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+                SetCommentHandlerError::Service(SetCommentError::Unauthorized) => StatusCode::UNAUTHORIZED,
+                SetCommentHandlerError::Service(SetCommentError::NotFound) => StatusCode::NOT_FOUND,
+                SetCommentHandlerError::Service(SetCommentError::Forbidden(_)) => StatusCode::FORBIDDEN,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (status, Json(error.to_api_error_response())).into_response()
+        }
+    })
+    .await;
+    drop(_game_update_guard);
+    match result {
+        Ok(response) => response,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// 卓のコメント設定リクエストハンドラ関数
+fn handle_set_comment<U, G>(
+    service: &GameService<U, G>,
+    request: SetCommentRequest,
+) -> Result<SetCommentResponse, SetCommentHandlerError>
+where
+    U: UserRepository,
+    G: GameRepository,
+{
+    request.validate().map_err(SetCommentHandlerError::InvalidRequest)?;
+
+    let comment = parse_comment(request.comment.as_deref(), || {
+        SetCommentHandlerError::InvalidRequest(SetCommentRequestValidationError::CommentTooLong)
+    })?;
+    let access_token = request.authorization.trim().get(7..).unwrap_or("").trim().to_string();
+
+    let comment = service
+        .set_comment(SetCommentCommand {
+            access_token,
+            game_uuid: request.game_uuid,
+            comment,
+        })
+        .map_err(SetCommentHandlerError::Service)?;
+
+    Ok(SetCommentResponse {
+        game_uuid: request.game_uuid,
+        comment,
     })
 }
 
@@ -1745,6 +1875,7 @@ where
             ),
             players,
             is_joined,
+            comment: game.comment.clone(),
         },
     })
 }
@@ -2728,6 +2859,16 @@ mod tests {
             Ok(())
         }
 
+        fn update_comment(&self, game_uuid: uuid::Uuid, comment: Option<&str>) -> Result<(), RepositoryError> {
+            let mut games = self.games.borrow_mut();
+            let existing = games
+                .iter_mut()
+                .find(|g| g.uuid == game_uuid)
+                .ok_or(RepositoryError::NotFound)?;
+            existing.comment = comment.map(str::to_string);
+            Ok(())
+        }
+
         fn assign_game_number(&self, game_uuid: uuid::Uuid) -> Result<i32, RepositoryError> {
             // 既に採番済みか確認
             if let Some(n) = self
@@ -2861,6 +3002,7 @@ mod tests {
                 first_period_hour,
                 requested_power: Some("f".to_string()),
                 keyword: None,
+                comment: None,
             },
         )
         .expect("create should succeed");
@@ -2904,6 +3046,7 @@ mod tests {
                 first_period_hour,
                 requested_power: None,
                 keyword: None,
+                comment: None,
             },
         )
         .expect("create should succeed");
@@ -2947,6 +3090,7 @@ mod tests {
                 first_period_hour,
                 requested_power: None,
                 keyword: None,
+                comment: None,
             },
         )
         .expect("create should succeed");
@@ -2976,6 +3120,7 @@ mod tests {
                 first_period_hour,
                 requested_power: None,
                 keyword: None,
+                comment: None,
             },
         )
         .expect_err("create should fail");
@@ -3007,6 +3152,7 @@ mod tests {
                 first_period_hour: 12,
                 requested_power: None,
                 keyword: None,
+                comment: None,
             },
         )
         .expect_err("create should fail");
@@ -3035,6 +3181,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation: {
                 use crate::domain::DurationType;
                 use crate::domain::FaceType;
@@ -3174,6 +3321,7 @@ mod tests {
                 first_period_hour,
                 requested_power: None,
                 keyword: Some("invalid!".to_string()),
+                comment: None,
             },
         )
         .expect_err("create should fail");
@@ -3226,6 +3374,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: owner_uuid,
@@ -6300,6 +6449,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![
                 Player {
@@ -6732,6 +6882,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![],
             phases: vec![Phase::new_ready()],
@@ -6980,6 +7131,7 @@ mod tests {
             uuid,
             game_number: None,
             keyword: None,
+            comment: None,
             regulation: test_regulation(),
             players: vec![],
             phases,
@@ -8120,5 +8272,226 @@ mod tests {
 
         let error = handle_get_games_board(&service, uuid, Some("1905s")).expect_err("should fail");
         assert!(matches!(error, GetGameResultHandlerError::SeasonNotFound));
+    }
+
+    // ------------------------------------------------------------------------
+    // 卓のコメント
+    // ------------------------------------------------------------------------
+
+    fn create_game_request_with_comment(comment: Option<&str>) -> CreateGameRequest {
+        let (start_date, first_period_hour) = future_start_params();
+        CreateGameRequest {
+            authorization: "Bearer token-owner".to_string(),
+            face_type: 1,
+            progress_mode: None,
+            duration_type: 1,
+            start_date,
+            first_period_hour,
+            requested_power: None,
+            keyword: None,
+            comment: comment.map(str::to_string),
+        }
+    }
+
+    /// コメントを付けて卓を作り、保存された卓のコメントを返す
+    fn create_game_and_get_inserted_comment(comment: Option<&str>) -> Result<Option<String>, CreateGameHandlerError> {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record_for_draw_proposal_tests(owner_uuid)]);
+        let game_repository = InMemoryGameRepository::new();
+        let service = GameService::new(user_repository.clone(), game_repository.clone());
+        let message_repository = new_test_message_repository();
+
+        handle_create_game(
+            &service,
+            &user_repository,
+            &message_repository,
+            create_game_request_with_comment(comment),
+        )?;
+        Ok(game_repository.last_inserted().expect("game should be inserted").comment)
+    }
+
+    fn set_comment_request(token: &str, game_uuid: uuid::Uuid, comment: Option<&str>) -> SetCommentRequest {
+        SetCommentRequest {
+            authorization: format!("Bearer {}", token),
+            game_uuid,
+            comment: comment.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn handle_create_game_stores_none_when_comment_is_absent_null_or_blank() {
+        assert_eq!(
+            create_game_and_get_inserted_comment(None).expect("create should succeed"),
+            None
+        );
+        assert_eq!(
+            create_game_and_get_inserted_comment(Some("")).expect("create should succeed"),
+            None
+        );
+        assert_eq!(
+            create_game_and_get_inserted_comment(Some(" \n\t　\r\n ")).expect("create should succeed"),
+            None
+        );
+    }
+
+    #[test]
+    fn handle_create_game_trims_comment_and_keeps_inner_newlines() {
+        let comment = create_game_and_get_inserted_comment(Some("\n  初心者歓迎です。\n<b>気軽に</b>どうぞ。 \n\n"))
+            .expect("create should succeed");
+        assert_eq!(comment.as_deref(), Some("初心者歓迎です。\n<b>気軽に</b>どうぞ。"));
+    }
+
+    #[test]
+    fn handle_create_game_accepts_comment_of_500_chars_counting_surrogate_pairs_as_one() {
+        let comment = "😀".repeat(MAX_COMMENT_CHARS);
+        let stored = create_game_and_get_inserted_comment(Some(&format!("  {}  ", comment))).expect("create should succeed");
+        assert_eq!(stored.as_deref(), Some(comment.as_str()));
+    }
+
+    #[test]
+    fn handle_create_game_rejects_comment_of_501_chars() {
+        let error =
+            create_game_and_get_inserted_comment(Some(&"あ".repeat(MAX_COMMENT_CHARS + 1))).expect_err("create should fail");
+        assert_eq!(error.code(), "invalid_request");
+        assert_eq!(
+            error.to_api_error_response().message,
+            "comment must be at most 500 characters"
+        );
+    }
+
+    #[test]
+    fn handle_get_game_returns_comment() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record_for_draw_proposal_tests(owner_uuid)]);
+        let mut with_comment = sample_in_progress_game_for_handler(owner_uuid);
+        with_comment.keyword = Some("secret".to_string());
+        with_comment.comment = Some("初心者歓迎です。\nのんびり".to_string());
+        let without_comment = sample_in_progress_game_for_handler(owner_uuid);
+        let (with_uuid, without_uuid) = (with_comment.uuid, without_comment.uuid);
+        let game_repository = InMemoryGameRepository::new_with_games(vec![with_comment, without_comment]);
+        let service = GameService::new(user_repository, game_repository);
+
+        let response = handle_get_game(&service, with_uuid, None).expect("get should succeed");
+        assert_eq!(response.game.comment.as_deref(), Some("初心者歓迎です。\nのんびり"));
+        let response = handle_get_game(&service, without_uuid, None).expect("get should succeed");
+        assert_eq!(response.game.comment, None);
+    }
+
+    #[test]
+    fn handle_set_comment_rewrites_and_clears_comment() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record_for_draw_proposal_tests(owner_uuid)]);
+        let game = sample_in_progress_game_for_handler(owner_uuid);
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let service = GameService::new(user_repository, game_repository);
+
+        let response = handle_set_comment(
+            &service,
+            set_comment_request("token-owner", game_uuid, Some("  あと 2 人募集中！\n")),
+        )
+        .expect("set should succeed");
+        assert_eq!(response.game_uuid, game_uuid);
+        assert_eq!(response.comment.as_deref(), Some("あと 2 人募集中！"));
+        let got = handle_get_game(&service, game_uuid, None).expect("get should succeed");
+        assert_eq!(got.game.comment.as_deref(), Some("あと 2 人募集中！"));
+
+        let response = handle_set_comment(&service, set_comment_request("token-owner", game_uuid, Some("   ")))
+            .expect("clear by blank should succeed");
+        assert_eq!(response.comment, None);
+        assert_eq!(handle_get_game(&service, game_uuid, None).expect("get").game.comment, None);
+
+        handle_set_comment(&service, set_comment_request("token-owner", game_uuid, Some("再募集"))).expect("set should succeed");
+        let response = handle_set_comment(&service, set_comment_request("token-owner", game_uuid, None))
+            .expect("clear by null should succeed");
+        assert_eq!(response.comment, None);
+        assert_eq!(handle_get_game(&service, game_uuid, None).expect("get").game.comment, None);
+    }
+
+    #[test]
+    fn handle_set_comment_rejects_non_owner() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let other_uuid = uuid::Uuid::now_v7();
+        let mut other = owner_user_record_for_draw_proposal_tests(other_uuid);
+        other.id = 2;
+        other.access_token = "token-other".to_string();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record_for_draw_proposal_tests(owner_uuid), other]);
+        let mut game = sample_in_progress_game_for_handler(owner_uuid);
+        game.players.push(Player {
+            user_uuid: other_uuid,
+            power: None,
+            is_accepting_draw: false,
+            progress_consented: false,
+            is_idle: false,
+            is_owner: false,
+            requested_power: None,
+        });
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let service = GameService::new(user_repository, game_repository);
+
+        let error = handle_set_comment(&service, set_comment_request("token-other", game_uuid, Some("乗っ取り")))
+            .expect_err("should fail for non-owner");
+        assert_eq!(error.code(), "forbidden");
+        assert_eq!(error.to_api_error_response().message, "user is not the owner of this game");
+        assert_eq!(handle_get_game(&service, game_uuid, None).expect("get").game.comment, None);
+    }
+
+    #[test]
+    fn handle_set_comment_rejects_501_chars_and_unknown_game_and_missing_authorization() {
+        let owner_uuid = uuid::Uuid::now_v7();
+        let user_repository = InMemoryUserRepository::new(vec![owner_user_record_for_draw_proposal_tests(owner_uuid)]);
+        let game = sample_in_progress_game_for_handler(owner_uuid);
+        let game_uuid = game.uuid;
+        let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+        let service = GameService::new(user_repository, game_repository);
+
+        let too_long = "😀".repeat(MAX_COMMENT_CHARS + 1);
+        let error = handle_set_comment(&service, set_comment_request("token-owner", game_uuid, Some(&too_long)))
+            .expect_err("should fail for too long comment");
+        assert_eq!(error.code(), "invalid_request");
+        assert_eq!(
+            error.to_api_error_response().message,
+            "comment must be at most 500 characters"
+        );
+
+        let error = handle_set_comment(&service, set_comment_request("token-owner", uuid::Uuid::now_v7(), Some("x")))
+            .expect_err("should fail for unknown game");
+        assert_eq!(error.code(), "not_found");
+
+        let error = handle_set_comment(&service, set_comment_request("token-unknown", game_uuid, Some("x")))
+            .expect_err("should fail for unknown token");
+        assert_eq!(error.code(), "unauthorized");
+
+        let mut request = set_comment_request("token-owner", game_uuid, Some("x"));
+        request.authorization = String::new();
+        let error = handle_set_comment(&service, request).expect_err("should fail without authorization");
+        assert_eq!(error.code(), "invalid_request");
+    }
+
+    #[test]
+    fn handle_set_comment_allows_owner_on_closed_and_aborted_games() {
+        for status in [
+            GameStatus::Closed,
+            GameStatus::Aborted,
+            GameStatus::Solo,
+            GameStatus::Draw,
+            GameStatus::Preparing,
+        ] {
+            let owner_uuid = uuid::Uuid::now_v7();
+            let user_repository = InMemoryUserRepository::new(vec![owner_user_record_for_draw_proposal_tests(owner_uuid)]);
+            let mut game = sample_in_progress_game_for_handler(owner_uuid);
+            game.status = status;
+            let game_uuid = game.uuid;
+            let game_repository = InMemoryGameRepository::new_with_games(vec![game]);
+            let service = GameService::new(user_repository, game_repository);
+
+            let response = handle_set_comment(
+                &service,
+                set_comment_request("token-owner", game_uuid, Some("ありがとうございました")),
+            )
+            .unwrap_or_else(|error| panic!("set should succeed on {:?}: {:?}", status, error));
+            assert_eq!(response.comment.as_deref(), Some("ありがとうございました"));
+        }
     }
 }

@@ -17,6 +17,8 @@ use super::JoinGameError;
 use super::JoinGameRequestValidationError;
 use super::ListGamesError;
 use super::RepositoryError;
+use super::SetCommentError;
+use super::SetCommentRequestValidationError;
 use super::SetDrawProposalError;
 use super::SetDrawProposalRequestValidationError;
 use super::SetNextUpdateAtError;
@@ -221,6 +223,7 @@ impl CreateGameHandlerError {
             Self::InvalidRequest(CreateGameRequestValidationError::InvalidKeyword) => {
                 "keyword must contain only alphanumeric characters".to_string()
             }
+            Self::InvalidRequest(CreateGameRequestValidationError::CommentTooLong) => comment_too_long_message(),
             Self::Service(CreateGameError::Forbidden(message)) => message.clone(),
             Self::Service(error) => error.to_string(),
         }
@@ -283,6 +286,63 @@ impl JoinGameHandlerError {
             Self::Service(error) => error.to_string(),
         }
     }
+}
+
+///
+/// 卓のコメント設定リクエストハンドラのエラーの列挙体
+///
+#[derive(Debug)]
+pub(crate) enum SetCommentHandlerError {
+    InvalidRequest(SetCommentRequestValidationError),
+    Service(SetCommentError),
+}
+
+/// 卓のコメント設定リクエストハンドラのエラーの列挙体の実装
+impl SetCommentHandlerError {
+    ///
+    /// エラーコードを取得する
+    ///
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::Service(SetCommentError::Unauthorized) => "unauthorized",
+            Self::Service(SetCommentError::NotFound) => "not_found",
+            Self::Service(SetCommentError::Forbidden(_)) => "forbidden",
+            Self::Service(SetCommentError::Repository(_)) => "repository_error",
+        }
+    }
+
+    ///
+    /// 卓のコメント設定リクエストハンドラのエラーを API エラーレスポンスに変換する
+    ///
+    pub(crate) fn to_api_error_response(&self) -> ApiErrorResponse {
+        ApiErrorResponse {
+            code: self.code(),
+            message: self.message(),
+        }
+    }
+
+    /// 卓のコメント設定リクエストハンドラのエラーに対応するエラーメッセージを生成する
+    fn message(&self) -> String {
+        match self {
+            Self::InvalidRequest(SetCommentRequestValidationError::MissingAuthorization) => {
+                "authorization header is required".to_string()
+            }
+            Self::InvalidRequest(SetCommentRequestValidationError::InvalidAuthorizationScheme) => {
+                "authorization must start with 'Bearer <token>'".to_string()
+            }
+            Self::InvalidRequest(SetCommentRequestValidationError::MissingAccessToken) => "access token is required".to_string(),
+            Self::InvalidRequest(SetCommentRequestValidationError::InvalidGameUuid) => "game_uuid is invalid".to_string(),
+            Self::InvalidRequest(SetCommentRequestValidationError::CommentTooLong) => comment_too_long_message(),
+            Self::Service(SetCommentError::Forbidden(message)) => message.clone(),
+            Self::Service(error) => error.to_string(),
+        }
+    }
+}
+
+/// コメントが長すぎるときのエラーメッセージを生成する
+fn comment_too_long_message() -> String {
+    format!("comment must be at most {} characters", super::MAX_COMMENT_CHARS)
 }
 
 ///

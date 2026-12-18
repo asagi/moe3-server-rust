@@ -68,6 +68,8 @@ pub(crate) use services::ListGamesError;
 pub(crate) use services::ListGamesResult;
 pub(crate) use services::LoginCommand;
 pub(crate) use services::LoginUser;
+pub(crate) use services::SetCommentCommand;
+pub(crate) use services::SetCommentError;
 pub(crate) use services::SetDrawProposalCommand;
 pub(crate) use services::SetDrawProposalError;
 pub(crate) use services::SetNextUpdateAtCommand;

@@ -25,6 +25,7 @@ use super::Power;
 use super::Province;
 use super::Regulation;
 use super::RepositoryError;
+use super::SetCommentError;
 use super::SetDrawProposalError;
 use super::SetNextUpdateAtError;
 use super::SetProgressConsensusError;
@@ -54,6 +55,8 @@ pub(crate) struct CreateGameCommand {
     pub regulation: Regulation,
     pub requested_power: Option<Power>,
     pub keyword: Option<String>,
+    /// 卓主が書く募集情報のコメント（ハンドラで前後の空白を落とし、長さを確かめたもの）
+    pub comment: Option<String>,
 }
 
 ///
@@ -85,6 +88,17 @@ pub(crate) struct JoinGameResult {
     pub game: Game,
     pub user_uuid: Uuid,
     pub requested_power: Option<Power>,
+}
+
+///
+/// 卓のコメント設定コマンドの構造体
+///
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SetCommentCommand {
+    pub access_token: String,
+    pub game_uuid: Uuid,
+    /// 新しいコメント（ハンドラで前後の空白を落とし、長さを確かめたもの）。`None` は消す
+    pub comment: Option<String>,
 }
 
 ///
@@ -375,6 +389,7 @@ where
             uuid: Uuid::now_v7(),
             game_number: None,
             keyword: command.keyword,
+            comment: command.comment,
             regulation: command.regulation,
             players: vec![owner],
             phases: vec![Phase::new_ready()],
@@ -513,6 +528,40 @@ where
             user_uuid: user.uuid,
             requested_power: command.requested_power,
         })
+    }
+
+    ///
+    /// 卓主権限で卓のコメントを書き換える・消す
+    ///
+    /// 卓のどの状態でも書き換えられる。書き換えたあとのコメントを返す。
+    ///
+    pub(crate) fn set_comment(&self, command: SetCommentCommand) -> Result<Option<String>, SetCommentError> {
+        let access_token = command.access_token.trim().to_string();
+        if access_token.is_empty() {
+            return Err(SetCommentError::Unauthorized);
+        }
+
+        let user = self
+            .user_repository
+            .find_by_access_token(&access_token)
+            .map_err(SetCommentError::Repository)?
+            .ok_or(SetCommentError::Unauthorized)?;
+
+        let game = self
+            .game_repository
+            .find_by_uuid(command.game_uuid)
+            .map_err(SetCommentError::Repository)?
+            .ok_or(SetCommentError::NotFound)?;
+
+        if !game.players.iter().any(|p| p.is_owner && p.user_uuid == user.uuid) {
+            return Err(SetCommentError::Forbidden("user is not the owner of this game".to_string()));
+        }
+
+        self.game_repository
+            .update_comment(game.uuid, command.comment.as_deref())
+            .map_err(SetCommentError::Repository)?;
+
+        Ok(command.comment)
     }
 
     ///
@@ -1580,6 +1629,16 @@ mod tests {
             Ok(())
         }
 
+        fn update_comment(&self, game_uuid: Uuid, comment: Option<&str>) -> Result<(), RepositoryError> {
+            let mut games = self.active_games.borrow_mut();
+            let existing = games
+                .iter_mut()
+                .find(|g| g.uuid == game_uuid)
+                .ok_or(RepositoryError::NotFound)?;
+            existing.comment = comment.map(str::to_string);
+            Ok(())
+        }
+
         fn assign_game_number(&self, game_uuid: Uuid) -> Result<i32, RepositoryError> {
             // 既に採番済みか確認
             if let Some(n) = self
@@ -1725,6 +1784,7 @@ mod tests {
                 regulation: sample_regulation(),
                 requested_power: Some(Power::France),
                 keyword: None,
+                comment: None,
             })
             .expect("create game should succeed");
 
@@ -1762,6 +1822,7 @@ mod tests {
                 regulation: sample_regulation(),
                 requested_power: None,
                 keyword: None,
+                comment: None,
             })
             .expect("create game should succeed");
 
@@ -1815,6 +1876,7 @@ mod tests {
                 regulation: past_regulation,
                 requested_power: None,
                 keyword: None,
+                comment: None,
             })
             .expect_err("create game should fail");
 
@@ -1841,6 +1903,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: Some(1),
             keyword: None,
+            comment: None,
             regulation: sample_regulation(),
             players: vec![Player {
                 user_uuid,
@@ -1867,6 +1930,7 @@ mod tests {
                 regulation: sample_regulation(),
                 requested_power: None,
                 keyword: None,
+                comment: None,
             })
             .expect_err("create game should fail");
 
@@ -1894,6 +1958,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: Some(1),
             keyword: None,
+            comment: None,
             regulation: sample_regulation(),
             players: vec![Player {
                 user_uuid,
@@ -1919,6 +1984,7 @@ mod tests {
             regulation: sample_regulation(),
             requested_power: None,
             keyword: None,
+            comment: None,
         });
 
         assert!(result.is_ok());
@@ -1945,6 +2011,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: Some(1),
             keyword: None,
+            comment: None,
             regulation: sample_regulation(),
             players: vec![Player {
                 user_uuid,
@@ -1970,6 +2037,7 @@ mod tests {
             regulation: sample_regulation(),
             requested_power: None,
             keyword: None,
+            comment: None,
         });
 
         assert!(result.is_ok());
@@ -1996,6 +2064,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: Some(1),
             keyword: None,
+            comment: None,
             regulation: sample_regulation(),
             players: vec![Player {
                 user_uuid,
@@ -2021,6 +2090,7 @@ mod tests {
             regulation: sample_regulation(),
             requested_power: None,
             keyword: None,
+            comment: None,
         });
 
         assert!(result.is_ok());
@@ -2056,6 +2126,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation: sample_regulation(),
             players: vec![Player {
                 user_uuid: player_user_uuid,
@@ -2161,6 +2232,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: Some(1),
             keyword: None,
+            comment: None,
             regulation: sample_regulation(),
             players: vec![Player {
                 user_uuid,
@@ -2246,6 +2318,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: Some(2),
             keyword: None,
+            comment: None,
             regulation: sample_regulation(),
             players: vec![Player {
                 user_uuid: Uuid::now_v7(),
@@ -2287,6 +2360,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation: sample_regulation(),
             players: vec![Player {
                 user_uuid: owner_uuid,

@@ -63,6 +63,7 @@ use super::handlers::post_auth_reset_token;
 use super::handlers::post_games;
 use super::handlers::post_games_messages;
 use super::handlers::post_games_players;
+use super::handlers::put_admin_games_comment;
 use super::handlers::put_admin_games_draw_proposal;
 use super::handlers::put_admin_games_next_update_at;
 use super::handlers::put_admin_games_progress_mode;
@@ -498,6 +499,7 @@ where
             "/games/{game_uuid}/progress-consensus",
             put(put_games_progress_consensus::<U, G, D>),
         )
+        .route("/admin/games/{game_uuid}/comment", put(put_admin_games_comment::<U, G, D>))
         .route(
             "/admin/games/{game_uuid}/draw-proposal",
             put(put_admin_games_draw_proposal::<U, G, D>),

@@ -67,6 +67,10 @@ pub(crate) struct Game {
     pub uuid: Uuid,
     pub(crate) game_number: Option<i32>,
     pub(crate) keyword: Option<String>,
+    /// 卓主が書く募集情報のコメント。未記入は `None`
+    ///
+    /// `GameRepository::update` では保存しない。書き換えは `GameRepository::update_comment` で行う。
+    pub(crate) comment: Option<String>,
     pub(crate) regulation: Regulation,
     pub(crate) players: Vec<Player>,
     pub(crate) phases: Vec<Phase>,
@@ -353,6 +357,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: Uuid::now_v7(),

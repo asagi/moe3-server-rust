@@ -8,6 +8,7 @@ use uuid::Uuid;
 use super::CreateGameRequestValidationError;
 use super::GetGamesRequestValidationError;
 use super::JoinGameRequestValidationError;
+use super::SetCommentRequestValidationError;
 use super::SetDrawProposalRequestValidationError;
 use super::SetNextUpdateAtRequestValidationError;
 use super::SetProgressConsensusRequestValidationError;
@@ -32,6 +33,7 @@ pub(crate) struct CreateGameRequestBody {
     pub first_period_hour: u8,
     pub requested_power: Option<String>,
     pub keyword: Option<String>,
+    pub comment: Option<String>,
 }
 
 ///
@@ -47,6 +49,7 @@ pub(crate) struct CreateGameRequest {
     pub first_period_hour: u8,
     pub requested_power: Option<String>,
     pub keyword: Option<String>,
+    pub comment: Option<String>,
 }
 
 /// 卓作成リクエストの構造体の実装
@@ -105,6 +108,45 @@ impl JoinGameRequest {
         let token = auth.trim_start_matches("Bearer ").trim();
         if token.is_empty() {
             return Err(JoinGameRequestValidationError::MissingAccessToken);
+        }
+
+        Ok(())
+    }
+}
+
+///
+/// 卓のコメント設定リクエストパラメータボディ構造体
+///
+#[derive(Debug, Deserialize)]
+pub(crate) struct SetCommentRequestBody {
+    /// 卓主が書く募集情報のコメント。`null`・省略・空白だけは消す
+    pub comment: Option<String>,
+}
+
+///
+/// 卓のコメント設定リクエストの構造体
+///
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SetCommentRequest {
+    pub authorization: String,
+    pub game_uuid: Uuid,
+    pub comment: Option<String>,
+}
+
+/// 卓のコメント設定リクエストの構造体の実装
+impl SetCommentRequest {
+    pub(crate) fn validate(&self) -> Result<(), SetCommentRequestValidationError> {
+        let auth = self.authorization.trim();
+        if auth.is_empty() {
+            return Err(SetCommentRequestValidationError::MissingAuthorization);
+        }
+
+        let token = match auth.get(..7) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("Bearer ") => auth.get(7..).unwrap_or("").trim(),
+            _ => return Err(SetCommentRequestValidationError::InvalidAuthorizationScheme),
+        };
+        if token.is_empty() {
+            return Err(SetCommentRequestValidationError::MissingAccessToken);
         }
 
         Ok(())
