@@ -36,17 +36,17 @@
 
 ## 卓主権限
 
-| メソッド | パス                                                                                   | 概要                               |
-| -------- | -------------------------------------------------------------------------------------- | ---------------------------------- |
-| `PUT`    | [`/admin/games/:game_uuid/units/:location` 🔗](./admin-games-units__put.md)            | ユニットの登録、変更（管理者も可） |
-| `DELETE` | [`/admin/games/:game_uuid/units/:location` 🔗](./admin-games-units__delete.md)         | ユニットの削除（管理者も可）       |
-| `PUT`    | [`/admin/games/:game_uuid/territories/:code` 🔗](./admin-games-territories__put.md)    | 占領情報の登録、変更（管理者も可） |
-| `DELETE` | [`/admin/games/:game_uuid/territories/:code` 🔗](./admin-games-territories__delete.md) | 占領情報の削除（管理者も可）       |
-| `PUT`    | [`/admin/games/:game_uuid/progress-mode` 🔗](./admin-games-progress-mode__put.md)      | 進行モードを合意進行に切り替える   |
-| `PUT`    | [`/admin/games/:game_uuid/next-update-at` 🔗](./admin-games-next-update-at__put.md)    | 次回更新時刻を変更する             |
-| `PUT`    | [`/admin/games/:game_uuid/start` 🔗](./admin-games-start__put.md)                      | 開始日と更新時刻を変更する         |
-| `PUT`    | [`/admin/games/:game_uuid/draw-proposal` 🔗](./admin-games-draw-proposal__put.md)      | 和平終了フラグを変更する           |
-| `PUT`    | [`/admin/games/:game_uuid/comment` 🔗](./admin-games-comment__put.md)                  | 卓のコメントを書き換える・消す     |
+| メソッド | パス                                                                                   | 概要                                           |
+| -------- | -------------------------------------------------------------------------------------- | ---------------------------------------------- |
+| `PUT`    | [`/admin/games/:game_uuid/units/:location` 🔗](./admin-games-units__put.md)            | ユニットの登録、変更（管理者も可）             |
+| `DELETE` | [`/admin/games/:game_uuid/units/:location` 🔗](./admin-games-units__delete.md)         | ユニットの削除（管理者も可）                   |
+| `PUT`    | [`/admin/games/:game_uuid/territories/:code` 🔗](./admin-games-territories__put.md)    | 占領情報の登録、変更（管理者も可）             |
+| `DELETE` | [`/admin/games/:game_uuid/territories/:code` 🔗](./admin-games-territories__delete.md) | 占領情報の削除（管理者も可）                   |
+| `PUT`    | [`/admin/games/:game_uuid/progress-mode` 🔗](./admin-games-progress-mode__put.md)      | 進行モードを合意進行に切り替える（管理者も可） |
+| `PUT`    | [`/admin/games/:game_uuid/next-update-at` 🔗](./admin-games-next-update-at__put.md)    | 次回更新時刻を変更する（管理者も可）           |
+| `PUT`    | [`/admin/games/:game_uuid/start` 🔗](./admin-games-start__put.md)                      | 開始日と更新時刻を変更する（管理者も可）       |
+| `PUT`    | [`/admin/games/:game_uuid/draw-proposal` 🔗](./admin-games-draw-proposal__put.md)      | 和平終了フラグを変更する（管理者も可）         |
+| `PUT`    | [`/admin/games/:game_uuid/comment` 🔗](./admin-games-comment__put.md)                  | 卓のコメントを書き換える・消す（管理者も可）   |
 
 ---
 
