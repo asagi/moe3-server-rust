@@ -55,7 +55,8 @@
         "is_eliminated": false
       }
     ],
-    "is_joined": false
+    "is_joined": false,
+    "comment": "初心者歓迎です。\nのんびり進めたいので、チャットは気軽にどうぞ。"
   }
 }
 ```
@@ -77,6 +78,7 @@
 | `start_at`       | `string`         | 開始日時（JST、`"YYYY-MM-DD HH:mm"` 形式。分は常に `00`）                                                                           |
 | `players`        | `object[]`       | 卓主を含む全参加者（参加申請の順）。下表参照                                                                                        |
 | `is_joined`      | `boolean`        | リクエスト者がその卓に参加（申請）済みか（未認証時は `false`）                                                                      |
+| `comment`        | `string \| null` | 卓主が書く募集情報のコメント（改行を含みうる。HTML のエスケープはしない）。未記入は `null`。認証の有無・卓の状態にかかわらず返す（鍵卓でも返す） |
 
 #### `regulation` の値
 

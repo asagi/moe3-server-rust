@@ -74,7 +74,11 @@ pub(crate) trait GameRepository {
     /// ユーザーが Solo / Draw / Closed / Aborted 以外のステータスの卓に参加中かどうかを返す。
     fn exists_active_game_for_user(&self, user_uuid: Uuid) -> Result<bool, RepositoryError>;
 
+    /// 卓を保存する。`comment` は保存しない（`update_comment` で書き換える）
     fn update(&self, game: &Game) -> Result<(), RepositoryError>;
+
+    /// 卓のコメントを書き換える。`None` は消す
+    fn update_comment(&self, game_uuid: Uuid, comment: Option<&str>) -> Result<(), RepositoryError>;
 
     /// 新規プレイヤーを卓に追加する（DB永続化）
     fn add_player(&self, game_uuid: Uuid, user_uuid: Uuid, requested_power: Option<Power>) -> Result<(), RepositoryError>;

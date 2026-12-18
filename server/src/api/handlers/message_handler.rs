@@ -1271,6 +1271,10 @@ mod tests {
             Ok(())
         }
 
+        fn update_comment(&self, _game_uuid: Uuid, _comment: Option<&str>) -> Result<(), RepositoryError> {
+            Err(RepositoryError::Unavailable("not used".to_string()))
+        }
+
         fn add_player(&self, _game_uuid: Uuid, _user_uuid: Uuid, _requested_power: Option<Power>) -> Result<(), RepositoryError> {
             Ok(())
         }
@@ -1373,6 +1377,7 @@ mod tests {
             uuid: Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation: Regulation::new(
                 FaceType::Girls,
                 ProgressMode::Scheduled,

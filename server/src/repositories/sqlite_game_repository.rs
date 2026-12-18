@@ -90,6 +90,7 @@ impl SqliteGameRepository {
                 uuid TEXT PRIMARY KEY,
                 game_number INTEGER,
                 keyword TEXT,
+                comment TEXT,
                 regulation_face_type INTEGER NOT NULL,
                 regulation_progress_mode INTEGER NOT NULL,
                 regulation_duration_type INTEGER NOT NULL,
@@ -151,6 +152,7 @@ impl SqliteGameRepository {
 
         self.add_game_players_is_idle_column()?;
         self.add_games_daily_update_minutes_column()?;
+        self.add_games_comment_column()?;
         self.migrate_ready_phase_initial_territories()?;
         self.migrate_release_eliminated_power_territories()?;
         self.migrate_closed_game_results()?;
@@ -208,6 +210,31 @@ impl SqliteGameRepository {
                 .map_err(|error| {
                     RepositoryError::Unavailable(format!("add games.regulation_daily_update_minutes column: {}", error))
                 })?;
+        }
+
+        Ok(())
+    }
+
+    ///
+    /// 既存 DB の games に comment 列が無い場合は追加する
+    ///
+    fn add_games_comment_column(&self) -> Result<(), RepositoryError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|error| RepositoryError::Unavailable(format!("lock sqlite connection: {}", error)))?;
+
+        let has_column: bool = connection
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('games') WHERE name = 'comment'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| RepositoryError::Unavailable(format!("inspect games table: {}", error)))?;
+        if !has_column {
+            connection
+                .execute("ALTER TABLE games ADD COLUMN comment TEXT", [])
+                .map_err(|error| RepositoryError::Unavailable(format!("add games.comment column: {}", error)))?;
         }
 
         Ok(())
@@ -765,6 +792,7 @@ impl SqliteGameRepository {
             start_date: String,
             first_period_hour: i32,
             daily_update_minutes: Option<i32>,
+            comment: Option<String>,
             status: String,
             is_draw: i32,
             is_solo: i32,
@@ -791,6 +819,7 @@ impl SqliteGameRepository {
                     is_solo: row.get(10)?,
                     next_update: row.get(11)?,
                     daily_update_minutes: row.get(12)?,
+                    comment: row.get(13)?,
                 })
             })
             .map_err(|error| RepositoryError::Unavailable(format!("query load games: {}", error)))?
@@ -966,6 +995,7 @@ impl SqliteGameRepository {
                 uuid,
                 game_number: row.game_number,
                 keyword: row.keyword,
+                comment: row.comment,
                 regulation,
                 players,
                 phases,
@@ -1225,8 +1255,9 @@ impl GameRepository for SqliteGameRepository {
                     next_update,
                     created_at,
                     updated_at,
-                    regulation_daily_update_minutes
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    regulation_daily_update_minutes,
+                    comment
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                 "#,
                 params![
                     game.uuid.to_string(),
@@ -1244,6 +1275,7 @@ impl GameRepository for SqliteGameRepository {
                     now,
                     now,
                     i32::from(game.regulation.daily_update_minutes()),
+                    game.comment,
                 ],
             )
             .map_err(|error| RepositoryError::Unavailable(format!("insert game: {}", error)))?;
@@ -1330,7 +1362,7 @@ impl GameRepository for SqliteGameRepository {
             r#"
             SELECT uuid, game_number, keyword, regulation_face_type, regulation_progress_mode,
                    regulation_duration_type, regulation_start_date, regulation_first_period_hour,
-                   status, is_draw, is_solo, next_update, regulation_daily_update_minutes
+                   status, is_draw, is_solo, next_update, regulation_daily_update_minutes, comment
             FROM games
             WHERE status NOT IN ('closed', 'aborted')
             "#,
@@ -1350,7 +1382,7 @@ impl GameRepository for SqliteGameRepository {
             r#"
             SELECT uuid, game_number, keyword, regulation_face_type, regulation_progress_mode,
                    regulation_duration_type, regulation_start_date, regulation_first_period_hour,
-                   status, is_draw, is_solo, next_update, regulation_daily_update_minutes
+                   status, is_draw, is_solo, next_update, regulation_daily_update_minutes, comment
             FROM games
             WHERE uuid = ?1
             "#,
@@ -1573,6 +1605,28 @@ impl GameRepository for SqliteGameRepository {
         transaction
             .commit()
             .map_err(|error| RepositoryError::Unavailable(format!("commit game update transaction: {}", error)))?;
+
+        Ok(())
+    }
+
+    /// 卓のコメントを書き換える
+    fn update_comment(&self, game_uuid: Uuid, comment: Option<&str>) -> Result<(), RepositoryError> {
+        let now = Utc::now().to_rfc3339();
+
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|error| RepositoryError::Unavailable(format!("lock sqlite connection: {}", error)))?;
+
+        let updated = connection
+            .execute(
+                "UPDATE games SET comment = ?2, updated_at = ?3 WHERE uuid = ?1",
+                params![game_uuid.to_string(), comment, now],
+            )
+            .map_err(|error| RepositoryError::Unavailable(format!("update game comment: {}", error)))?;
+        if updated == 0 {
+            return Err(RepositoryError::NotFound);
+        }
 
         Ok(())
     }
@@ -1875,6 +1929,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: owner_uuid,
@@ -1933,6 +1988,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -2056,6 +2112,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -2104,6 +2161,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -2171,6 +2229,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -2218,6 +2277,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -2269,6 +2329,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -2357,6 +2418,80 @@ mod tests {
             restored.regulation.daily_update_time,
             chrono::NaiveTime::from_hms_opt(21, 0, 0).expect("valid time")
         );
+        // comment 列も足され、既存の卓は未記入として読める
+        assert_eq!(restored.comment, None);
+    }
+
+    #[test]
+    fn insert_and_update_comment_persist_comment_and_update_keeps_it() {
+        let repository = SqliteGameRepository::new_in_memory().expect("repository should initialize");
+        let regulation = Regulation::new(
+            FaceType::Girls,
+            ProgressMode::Scheduled,
+            DurationType::Short,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 20).expect("valid date"),
+            21,
+        )
+        .expect("valid regulation");
+        let mut game = Game {
+            uuid: uuid::Uuid::now_v7(),
+            game_number: None,
+            keyword: None,
+            comment: None,
+            regulation,
+            players: vec![Player {
+                user_uuid: uuid::Uuid::now_v7(),
+                power: None,
+                is_accepting_draw: false,
+                progress_consented: false,
+                is_idle: false,
+                is_owner: true,
+                requested_power: None,
+            }],
+            phases: vec![Phase::new_ready()],
+            status: GameStatus::Preparing,
+            is_draw: false,
+            is_solo: false,
+            next_update_at: None,
+        };
+        game.comment = Some("初心者歓迎です。\nのんびり😀".to_string());
+        let created = repository.insert(NewGame { game }).expect("insert should succeed");
+
+        let restored = repository
+            .find_by_uuid(created.uuid)
+            .expect("find")
+            .expect("game should exist");
+        assert_eq!(restored.comment.as_deref(), Some("初心者歓迎です。\nのんびり😀"));
+
+        repository
+            .update_comment(created.uuid, Some("あと 2 人募集中！"))
+            .expect("update_comment should succeed");
+        let mut restored = repository
+            .find_by_uuid(created.uuid)
+            .expect("find")
+            .expect("game should exist");
+        assert_eq!(restored.comment.as_deref(), Some("あと 2 人募集中！"));
+
+        // update は comment を保存しない（古い値で上書きしない）
+        restored.comment = Some("古いコメント".to_string());
+        repository.update(&restored).expect("update should succeed");
+        let restored = repository
+            .find_by_uuid(created.uuid)
+            .expect("find")
+            .expect("game should exist");
+        assert_eq!(restored.comment.as_deref(), Some("あと 2 人募集中！"));
+
+        repository.update_comment(created.uuid, None).expect("clear should succeed");
+        let restored = repository
+            .find_by_uuid(created.uuid)
+            .expect("find")
+            .expect("game should exist");
+        assert_eq!(restored.comment, None);
+
+        assert_eq!(
+            repository.update_comment(uuid::Uuid::now_v7(), Some("x")),
+            Err(RepositoryError::NotFound)
+        );
     }
 
     #[test]
@@ -2376,6 +2511,7 @@ mod tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -2487,6 +2623,7 @@ mod transaction_tests {
             uuid: game_uuid,
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -2538,6 +2675,7 @@ mod transaction_tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -2574,6 +2712,7 @@ mod transaction_tests {
             uuid,
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: owner_uuid,
@@ -3062,6 +3201,7 @@ mod transaction_tests {
             uuid: uuid::Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation,
             players: vec![Player {
                 user_uuid: uuid::Uuid::now_v7(),
@@ -3114,6 +3254,7 @@ mod migration_tests {
             uuid: Uuid::now_v7(),
             game_number: None,
             keyword: None,
+            comment: None,
             regulation: Regulation::new(
                 FaceType::Girls,
                 ProgressMode::Scheduled,

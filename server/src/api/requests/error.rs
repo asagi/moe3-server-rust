@@ -35,6 +35,7 @@ pub(crate) enum CreateGameRequestValidationError {
     InvalidRequestedPower,
     InvalidFirstPeriodHour,
     InvalidKeyword,
+    CommentTooLong,
 }
 
 ///
@@ -48,6 +49,18 @@ pub(crate) enum JoinGameRequestValidationError {
     InvalidGameUuid,
     InvalidRequestedPower,
     InvalidKeyword,
+}
+
+///
+/// 卓のコメント設定リクエストのバリデーションエラーの列挙体
+///
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SetCommentRequestValidationError {
+    MissingAuthorization,
+    InvalidAuthorizationScheme,
+    MissingAccessToken,
+    InvalidGameUuid,
+    CommentTooLong,
 }
 
 ///

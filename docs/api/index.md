@@ -46,6 +46,7 @@
 | `PUT`    | [`/admin/games/:game_uuid/next-update-at` 🔗](./admin-games-next-update-at__put.md)    | 次回更新時刻を変更する             |
 | `PUT`    | [`/admin/games/:game_uuid/start` 🔗](./admin-games-start__put.md)                      | 開始日と更新時刻を変更する         |
 | `PUT`    | [`/admin/games/:game_uuid/draw-proposal` 🔗](./admin-games-draw-proposal__put.md)      | 和平終了フラグを変更する           |
+| `PUT`    | [`/admin/games/:game_uuid/comment` 🔗](./admin-games-comment__put.md)                  | 卓のコメントを書き換える・消す     |
 
 ---
 

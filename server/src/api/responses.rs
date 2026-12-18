@@ -37,6 +37,7 @@ pub(crate) use game_response::GetGameResponseUser;
 pub(crate) use game_response::GetGameResultResponse;
 pub(crate) use game_response::GetGamesResponse;
 pub(crate) use game_response::JoinGameResponse;
+pub(crate) use game_response::SetCommentResponse;
 pub(crate) use game_response::SetDrawProposalResponse;
 pub(crate) use game_response::SetNextUpdateAtResponse;
 pub(crate) use game_response::SetProgressConsensusResponse;

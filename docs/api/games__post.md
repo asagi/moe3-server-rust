@@ -36,6 +36,7 @@
 - `progress_mode` (`integer | null`)
 - `requested_power` (`string | null`)
 - `keyword` (`string | null`)
+- `comment` (`string | null`)
 
 ### 値定義
 
@@ -80,6 +81,15 @@
 - 前後の空白はトリムされる
 - トリム後に空文字となる場合はキーワードなしとして扱われる
 - 英数字（ASCII）のみ許容。それ以外は `400 Bad Request`
+
+#### `comment`
+
+- 卓主が書く募集情報のコメント。`GET /games/:game_uuid` の `game.comment` で返す（卓一覧には出さない）
+- 未指定または `null` は未記入
+- 前後の空白・改行を落として保存する。落としたあとが空なら未記入（`null`）として保存する
+- 落としたあとの長さが 500 文字（Unicode のコードポイント数。絵文字などのサロゲートペアも 1 文字）を超えたら `400 Bad Request`
+- 中の改行（`\n`）はそのまま保存する。HTML のエスケープなどはしない
+- 作ったあとは [`PUT /admin/games/:game_uuid/comment`](./admin-games-comment__put.md) で卓主が書き換え・消去できる
 
 ## リクエスト例
 
@@ -142,6 +152,20 @@
   "first_period_hour": 12,
   "requested_power": null,
   "keyword": "secret123"
+}
+```
+
+### comment 指定
+
+```json
+{
+  "face_type": 1,
+  "duration_type": 2,
+  "start_date": "2026-12-20",
+  "first_period_hour": 21,
+  "requested_power": null,
+  "keyword": null,
+  "comment": "初心者歓迎です。\nのんびり進めたいので、チャットは気軽にどうぞ。"
 }
 ```
 
@@ -209,6 +233,12 @@
 | 条件                                 | message                                               |
 | ------------------------------------ | ----------------------------------------------------- |
 | keyword に英数字以外の文字が含まれる | `"keyword must contain only alphanumeric characters"` |
+
+#### リクエストボディ検証 — comment
+
+| 条件                                           | message                                     |
+| ---------------------------------------------- | ------------------------------------------- |
+| 前後の空白を落とした comment が 500 文字を超える | `"comment must be at most 500 characters"` |
 
 ### `401 Unauthorized` — `code: unauthorized`
 
