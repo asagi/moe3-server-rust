@@ -531,7 +531,7 @@ where
     }
 
     ///
-    /// 卓主権限で卓のコメントを書き換える・消す
+    /// 卓主（か管理者）の権限で卓のコメントを書き換える・消す
     ///
     /// 卓のどの状態でも書き換えられる。書き換えたあとのコメントを返す。
     ///
@@ -553,9 +553,7 @@ where
             .map_err(SetCommentError::Repository)?
             .ok_or(SetCommentError::NotFound)?;
 
-        if !game.players.iter().any(|p| p.is_owner && p.user_uuid == user.uuid) {
-            return Err(SetCommentError::Forbidden("user is not the owner of this game".to_string()));
-        }
+        ensure_owner_or_admin(&game, &user).map_err(SetCommentError::Forbidden)?;
 
         self.game_repository
             .update_comment(game.uuid, command.comment.as_deref())
@@ -565,7 +563,7 @@ where
     }
 
     ///
-    /// 卓主権限で和平終了フラグを設定する
+    /// 卓主（か管理者）の権限で和平終了フラグを設定する
     ///
     pub(crate) fn set_draw_proposal(
         &self,
@@ -588,13 +586,7 @@ where
             .map_err(SetDrawProposalError::Repository)?
             .ok_or(SetDrawProposalError::NotFound)?;
 
-        let owner =
-            game.players
-                .iter()
-                .find(|p| p.is_owner && p.user_uuid == user.uuid)
-                .ok_or(SetDrawProposalError::Forbidden(
-                    "user is not the owner of this game".to_string(),
-                ))?;
+        ensure_owner_or_admin(&game, &user).map_err(SetDrawProposalError::Forbidden)?;
 
         // 最新フェイズがメインフェイズ以外の場合はエラー
         let latest_phase = game
@@ -617,8 +609,9 @@ where
             return Err(SetDrawProposalError::PhaseConflict);
         }
 
-        // 状態が既に同じなら変更なしで OK を返す
-        if owner.is_accepting_draw == command.draw_proposal {
+        // 状態が既に同じなら変更なしで OK を返す（操作した人ではなく卓主の行で比べる）
+        let owner_is_accepting_draw = game.players.iter().find(|p| p.is_owner).is_some_and(|p| p.is_accepting_draw);
+        if owner_is_accepting_draw == command.draw_proposal {
             return Ok(SetDrawProposalResult { game, changed: false });
         }
 
@@ -638,7 +631,7 @@ where
     }
 
     ///
-    /// 卓主権限で次回更新時刻を変更する（延長・前倒し）
+    /// 卓主（か管理者）の権限で次回更新時刻を変更する（延長・前倒し）
     ///
     pub(crate) fn set_next_update_at(
         &self,
@@ -648,7 +641,7 @@ where
     }
 
     ///
-    /// 卓主権限で次回更新時刻を変更する（現在時刻 `now`（UTC）を指定する版）
+    /// 卓主（か管理者）の権限で次回更新時刻を変更する（現在時刻 `now`（UTC）を指定する版）
     ///
     /// - メインフェイズ・感想戦の間だけ変更できる。
     /// - 変更後の時刻が `now + 30 分` 以前なら `TooSoon` を返す（同じ時刻なら何もせずに成功する）。
@@ -677,10 +670,7 @@ where
             .map_err(SetNextUpdateAtError::Repository)?
             .ok_or(SetNextUpdateAtError::NotFound)?;
 
-        game.players
-            .iter()
-            .find(|p| p.is_owner && p.user_uuid == user.uuid)
-            .ok_or_else(|| SetNextUpdateAtError::Forbidden("user is not the owner of this game".to_string()))?;
+        ensure_owner_or_admin(&game, &user).map_err(SetNextUpdateAtError::Forbidden)?;
 
         let latest_phase = game
             .phases
@@ -783,14 +773,14 @@ where
     }
 
     ///
-    /// 卓主権限で、開戦前夜の開始日と更新時刻（first_period_hour）を変更する
+    /// 卓主（か管理者）の権限で、開戦前夜の開始日と更新時刻（first_period_hour）を変更する
     ///
     pub(crate) fn set_start(&self, command: SetStartCommand) -> Result<SetStartResult, SetStartError> {
         self.set_start_at(command, chrono::Utc::now().naive_utc())
     }
 
     ///
-    /// 卓主権限で、開戦前夜の開始日と更新時刻を変更する（現在時刻 `now`（UTC）を指定する版）
+    /// 卓主（か管理者）の権限で、開戦前夜の開始日と更新時刻を変更する（現在時刻 `now`（UTC）を指定する版）
     ///
     /// - 募集中・開始待ち（最新フェイズが開戦前夜）の間だけ変更できる。
     /// - レギュレーションの `start_date` / `first_period_hour` と、次回更新時刻（＝開始日時）をまとめて変える。
@@ -819,10 +809,7 @@ where
             .map_err(SetStartError::Repository)?
             .ok_or(SetStartError::NotFound)?;
 
-        game.players
-            .iter()
-            .find(|p| p.is_owner && p.user_uuid == user.uuid)
-            .ok_or_else(|| SetStartError::Forbidden("user is not the owner of this game".to_string()))?;
+        ensure_owner_or_admin(&game, &user).map_err(SetStartError::Forbidden)?;
 
         let is_before_start = matches!(game.status, GameStatus::Preparing | GameStatus::Ready)
             && game
@@ -1122,7 +1109,7 @@ where
     }
 
     ///
-    /// 卓主権限で進行モードを合意進行に変更する
+    /// 卓主（か管理者）の権限で進行モードを合意進行に変更する
     ///
     pub(crate) fn set_progress_mode(
         &self,
@@ -1144,10 +1131,7 @@ where
             .map_err(SetProgressModeError::Repository)?
             .ok_or(SetProgressModeError::NotFound)?;
 
-        game.players
-            .iter()
-            .find(|p| p.is_owner && p.user_uuid == user.uuid)
-            .ok_or_else(|| SetProgressModeError::Forbidden("user is not the owner of this game".to_string()))?;
+        ensure_owner_or_admin(&game, &user).map_err(SetProgressModeError::Forbidden)?;
 
         let latest_phase = game
             .phases
@@ -1418,6 +1402,19 @@ fn release_territories_if_eliminated_by_edit(phase: &mut Phase, power: Power) ->
 }
 
 ///
+/// 卓主の操作ができるか（卓主か管理者（`is_admin`）か）を検証する
+///
+/// 管理者は卓に参加していなくてよい。できない場合は `403 Forbidden` 用のメッセージを返す。
+///
+fn ensure_owner_or_admin(game: &Game, user: &UserRecord) -> Result<(), String> {
+    let is_owner = game.players.iter().any(|p| p.is_owner && p.user_uuid == user.uuid);
+    if !is_owner && !user.is_admin {
+        return Err("user is neither the owner of this game nor an administrator".to_string());
+    }
+    Ok(())
+}
+
+///
 /// 盤面（ユニット配置・占領情報）を編集できるかを検証する
 ///
 /// - 卓主または管理者（`is_admin`）であること
@@ -1427,10 +1424,7 @@ fn release_territories_if_eliminated_by_edit(phase: &mut Phase, power: Power) ->
 /// 編集できない場合は `403 Forbidden` 用のメッセージを返す。`target` はメッセージに使う対象名（`units` など）。
 ///
 fn ensure_board_editable(game: &Game, user: &UserRecord, target: &str) -> Result<(), String> {
-    let is_owner = game.players.iter().any(|p| p.is_owner && p.user_uuid == user.uuid);
-    if !is_owner && !user.is_admin {
-        return Err("user is neither the owner of this game nor an administrator".to_string());
-    }
+    ensure_owner_or_admin(game, user)?;
 
     if matches!(game.status, GameStatus::Closed | GameStatus::Aborted) {
         return Err(format!("{} cannot be set in a finished game", target));
@@ -4447,6 +4441,272 @@ mod tests {
             last_access_at: Utc::now(),
             is_admin: true,
         }
+    }
+
+    // ============================================================================
+    // 卓主の操作を管理者も使える（set_comment / set_start / set_next_update_at / set_draw_proposal / set_progress_mode）
+    // ============================================================================
+
+    const OWNER_OR_ADMIN_FORBIDDEN_MESSAGE: &str = "user is neither the owner of this game nor an administrator";
+
+    /// 卓主・卓に参加していない管理者・卓主でも管理者でもない参加者（token-other）のいる卓のサービスを作る
+    fn service_with_owner_admin_and_other(
+        game: Game,
+    ) -> (
+        GameService<InMemoryUserRepository, InMemoryGameRepository>,
+        InMemoryGameRepository,
+        Uuid,
+    ) {
+        let owner_uuid = game
+            .players
+            .iter()
+            .find(|p| p.is_owner)
+            .expect("owner should exist")
+            .user_uuid;
+        let other_uuid = Uuid::now_v7();
+        let mut game = game;
+        game.players.push(Player {
+            user_uuid: other_uuid,
+            power: None,
+            is_accepting_draw: false,
+            progress_consented: false,
+            is_idle: false,
+            is_owner: false,
+            requested_power: None,
+        });
+        let game_uuid = game.uuid;
+        let user_repository = InMemoryUserRepository::new(vec![
+            owner_user_record(owner_uuid),
+            admin_user_record(Uuid::now_v7()),
+            player_user_record(other_uuid, "token-other"),
+        ]);
+        let game_repository = InMemoryGameRepository::new(vec![game]);
+        let service = GameService::new(user_repository, game_repository.clone());
+        (service, game_repository, game_uuid)
+    }
+
+    #[test]
+    fn set_comment_allows_admin_not_in_game() {
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(sample_in_progress_game(Uuid::now_v7()));
+
+        let comment = service
+            .set_comment(SetCommentCommand {
+                access_token: "token-admin".to_string(),
+                game_uuid,
+                comment: Some("管理人です".to_string()),
+            })
+            .expect("admin should be allowed");
+
+        assert_eq!(comment.as_deref(), Some("管理人です"));
+        let game = repository.find_by_uuid(game_uuid).unwrap().unwrap();
+        assert_eq!(game.comment.as_deref(), Some("管理人です"));
+    }
+
+    #[test]
+    fn set_comment_rejects_neither_owner_nor_admin() {
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(sample_in_progress_game(Uuid::now_v7()));
+
+        let error = service
+            .set_comment(SetCommentCommand {
+                access_token: "token-other".to_string(),
+                game_uuid,
+                comment: Some("乗っ取り".to_string()),
+            })
+            .expect_err("non-owner should be rejected");
+
+        assert!(matches!(error, SetCommentError::Forbidden(ref m) if m == OWNER_OR_ADMIN_FORBIDDEN_MESSAGE));
+        assert_eq!(repository.find_by_uuid(game_uuid).unwrap().unwrap().comment, None);
+    }
+
+    #[test]
+    fn set_start_allows_admin_not_in_game() {
+        let game = sample_before_start_game(Uuid::now_v7(), GameStatus::Preparing);
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(game);
+
+        let result = service
+            .set_start_at(
+                SetStartCommand {
+                    access_token: "token-admin".to_string(),
+                    game_uuid,
+                    start_date: chrono::NaiveDate::from_ymd_opt(2099, 6, 20).unwrap(),
+                    first_period_hour: 21,
+                    dry_run: false,
+                },
+                jst_to_utc("2099-06-15 12:00"),
+            )
+            .expect("admin should be allowed");
+
+        assert!(result.changed);
+        let updated = repository.updated_first().expect("update should be called");
+        assert_eq!(updated.next_update_at, Some(jst_to_utc("2099-06-20 21:00")));
+    }
+
+    #[test]
+    fn set_start_rejects_neither_owner_nor_admin_with_message() {
+        let game = sample_before_start_game(Uuid::now_v7(), GameStatus::Preparing);
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(game);
+
+        let result = service.set_start_at(
+            SetStartCommand {
+                access_token: "token-other".to_string(),
+                game_uuid,
+                start_date: chrono::NaiveDate::from_ymd_opt(2099, 6, 20).unwrap(),
+                first_period_hour: 21,
+                dry_run: false,
+            },
+            jst_to_utc("2099-06-15 12:00"),
+        );
+
+        assert!(matches!(result, Err(SetStartError::Forbidden(ref m)) if m == OWNER_OR_ADMIN_FORBIDDEN_MESSAGE));
+        assert!(repository.updated_first().is_none());
+    }
+
+    #[test]
+    fn set_start_rejects_admin_after_start() {
+        // フェイズの条件は管理者でも卓主と同じ
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(sample_in_progress_game(Uuid::now_v7()));
+
+        let result = service.set_start_at(
+            SetStartCommand {
+                access_token: "token-admin".to_string(),
+                game_uuid,
+                start_date: chrono::NaiveDate::from_ymd_opt(2099, 6, 20).unwrap(),
+                first_period_hour: 21,
+                dry_run: false,
+            },
+            jst_to_utc("2099-06-15 12:00"),
+        );
+
+        assert!(matches!(
+            result,
+            Err(SetStartError::Forbidden(ref m)) if m == "start can only be changed before the game starts"
+        ));
+        assert!(repository.updated_first().is_none());
+    }
+
+    fn set_next_update_at_command(token: &str, game_uuid: Uuid) -> SetNextUpdateAtCommand {
+        SetNextUpdateAtCommand {
+            access_token: token.to_string(),
+            game_uuid,
+            next_update_at: "2099-06-15 15:00".to_string(),
+            season: "1901s".to_string(),
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn set_next_update_at_allows_admin_not_in_game() {
+        let mut game = sample_in_progress_game(Uuid::now_v7());
+        game.next_update_at = Some(jst_to_utc("2099-06-15 14:00"));
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(game);
+
+        let result = service
+            .set_next_update_at_at(
+                set_next_update_at_command("token-admin", game_uuid),
+                jst_to_utc("2099-06-15 12:00"),
+            )
+            .expect("admin should be allowed");
+
+        assert!(result.changed);
+        let updated = repository.updated_first().expect("update should be called");
+        assert_eq!(updated.next_update_at, Some(jst_to_utc("2099-06-15 15:00")));
+    }
+
+    #[test]
+    fn set_next_update_at_rejects_neither_owner_nor_admin() {
+        let mut game = sample_in_progress_game(Uuid::now_v7());
+        game.next_update_at = Some(jst_to_utc("2099-06-15 14:00"));
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(game);
+
+        let result = service.set_next_update_at_at(
+            set_next_update_at_command("token-other", game_uuid),
+            jst_to_utc("2099-06-15 12:00"),
+        );
+
+        assert!(matches!(result, Err(SetNextUpdateAtError::Forbidden(ref m)) if m == OWNER_OR_ADMIN_FORBIDDEN_MESSAGE));
+        assert!(repository.updated_first().is_none());
+    }
+
+    fn set_draw_proposal_command(token: &str, game_uuid: Uuid, draw_proposal: bool) -> SetDrawProposalCommand {
+        SetDrawProposalCommand {
+            access_token: token.to_string(),
+            game_uuid,
+            draw_proposal,
+            season: None,
+        }
+    }
+
+    #[test]
+    fn set_draw_proposal_allows_admin_not_in_game_and_compares_owner_row() {
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(sample_in_progress_game(Uuid::now_v7()));
+
+        // 管理者が宣言すると、卓主の行のフラグが立つ
+        let result = service
+            .set_draw_proposal(set_draw_proposal_command("token-admin", game_uuid, true))
+            .expect("admin should be allowed");
+        assert!(result.changed);
+        let game = repository.find_by_uuid(game_uuid).unwrap().unwrap();
+        assert!(game.players.iter().find(|p| p.is_owner).unwrap().is_accepting_draw);
+        assert!(game.players.iter().filter(|p| !p.is_owner).all(|p| !p.is_accepting_draw));
+
+        // 卓主の行と同じ値なら変更なし
+        let result = service
+            .set_draw_proposal(set_draw_proposal_command("token-admin", game_uuid, true))
+            .expect("admin should be allowed");
+        assert!(!result.changed);
+
+        // 撤回も卓主の行で比べる
+        let result = service
+            .set_draw_proposal(set_draw_proposal_command("token-admin", game_uuid, false))
+            .expect("admin should be allowed");
+        assert!(result.changed);
+        let game = repository.find_by_uuid(game_uuid).unwrap().unwrap();
+        assert!(!game.players.iter().find(|p| p.is_owner).unwrap().is_accepting_draw);
+    }
+
+    #[test]
+    fn set_draw_proposal_rejects_neither_owner_nor_admin_with_message() {
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(sample_in_progress_game(Uuid::now_v7()));
+
+        let error = service
+            .set_draw_proposal(set_draw_proposal_command("token-other", game_uuid, true))
+            .expect_err("non-owner should be rejected");
+
+        assert!(matches!(error, SetDrawProposalError::Forbidden(ref m) if m == OWNER_OR_ADMIN_FORBIDDEN_MESSAGE));
+        assert!(repository.updated_first().is_none());
+    }
+
+    #[test]
+    fn set_progress_mode_allows_admin_not_in_game() {
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(sample_in_progress_game(Uuid::now_v7()));
+
+        let result = service
+            .set_progress_mode(SetProgressModeCommand {
+                access_token: "token-admin".to_string(),
+                game_uuid,
+                season: "1901s".to_string(),
+            })
+            .expect("admin should be allowed");
+
+        assert!(result.changed);
+        let updated = repository.updated_first().expect("update should be called");
+        assert_eq!(updated.regulation.progress_mode, ProgressMode::Consensus);
+    }
+
+    #[test]
+    fn set_progress_mode_rejects_neither_owner_nor_admin_with_message() {
+        let (service, repository, game_uuid) = service_with_owner_admin_and_other(sample_in_progress_game(Uuid::now_v7()));
+
+        let error = service
+            .set_progress_mode(SetProgressModeCommand {
+                access_token: "token-other".to_string(),
+                game_uuid,
+                season: "1901s".to_string(),
+            })
+            .expect_err("non-owner should be rejected");
+
+        assert!(matches!(error, SetProgressModeError::Forbidden(ref m) if m == OWNER_OR_ADMIN_FORBIDDEN_MESSAGE));
+        assert!(repository.updated_first().is_none());
     }
 
     /// 盤面編集の 4 操作（ユニット配置・削除、占領設定・削除）

@@ -8433,7 +8433,10 @@ mod tests {
         let error = handle_set_comment(&service, set_comment_request("token-other", game_uuid, Some("乗っ取り")))
             .expect_err("should fail for non-owner");
         assert_eq!(error.code(), "forbidden");
-        assert_eq!(error.to_api_error_response().message, "user is not the owner of this game");
+        assert_eq!(
+            error.to_api_error_response().message,
+            "user is neither the owner of this game nor an administrator"
+        );
         assert_eq!(handle_get_game(&service, game_uuid, None).expect("get").game.comment, None);
     }
 
